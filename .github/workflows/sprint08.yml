@@ -1,4 +1,4 @@
-name: SignalBoard Sprint13 backtest + explorer
+name: SignalBoard Sprint14 multi-stock AI
 on:
   workflow_dispatch:
   schedule:
@@ -13,7 +13,7 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 22
+    timeout-minutes: 28
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url || steps.retry_deployment.outputs.page_url }}
@@ -45,6 +45,8 @@ jobs:
           .risk/bin/python sprint12.py test
           python3 -m py_compile sprint13.py
           .risk/bin/python sprint13.py test
+          python3 -m py_compile sprint14.py
+          .risk/bin/python sprint14.py test
       - name: Build allowlisted public files
         run: |
           mkdir -p site
@@ -59,7 +61,11 @@ jobs:
           HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sprint12.py collect --out site
           .risk/bin/python sprint12.py report --out site
           .risk/bin/python sprint13.py run --out site
-          test "$(find site -type f | wc -l)" -eq 16
+          HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sprint14.py collect --out site
+          .risk/bin/python sprint14.py evaluate --out site
+          test "$(find site -type f | wc -l)" -eq 18
+          for f in multi.json multi.html; do test -s "site/$f"; done
+          grep -qF 'href="multi.html"' site/explore.html
           for f in backtest.json backtest.html explore.json explore.html; do test -s "site/$f"; done
           grep -qF 'href="backtest.html"' site/risk.html
           grep -qF 'href="explore.html"' site/index.html
