@@ -77,11 +77,11 @@ def trading_candidates(today,calendar_days=150):
 def price_sql(dates):
     # Exact date keys with NVDA on the composite primary key, not a large range scan.
     days=','.join("'"+dt.date.fromisoformat(d).isoformat()+"'" for d in dates)
-    return 'SELECT date, open, high, low, close, volume FROM ohlcv FORCE INDEX (PRIMARY) WHERE date IN ('+days+") AND act_symbol='NVDA'"
+    return "SELECT date, open, high, low, close, volume FROM ohlcv WHERE act_symbol='NVDA' AND date IN ("+days+")"
 
 def decode_v2(payload):
     d=payload['data']
-    if d.get('status')!='success': raise ValueError('DoltHub v2 query '+str(d.get('status')))
+    if d.get('status')!='success': raise ValueError('DoltHub v2 query '+str(d.get('status'))+' '+str(d.get('message',''))[:140])
     names=[c['name'].lower() for c in d['columns']]
     if not set(PRICE_FIELDS).issubset(names) or len(set(names))!=len(names): raise ValueError('invalid price schema')
     if any(len(r)!=len(names) for r in d['rows']): raise ValueError('invalid price row')
@@ -102,28 +102,34 @@ def validate_history(raw,today):
 
 def stock(today):
     days=trading_candidates(today)
-    query=price_sql(days)
-    try:
-        url=DOLT_V2+'?'+urllib.parse.urlencode({'ref':'master','q':query,'limit':150,'timeout_ms':60000})
-        raw=decode_v2(json.loads(fetch(url,timeout=70)))
-        rows=validate_history(raw,today)
-        if len(rows)<70: raise ValueError('incomplete initial history')
-        return [{**r,'source':'DoltHub SQL v2'} for r in indicators(rows)]
-    except (OSError,ValueError,TypeError,KeyError) as exc:
-        print('DoltHub v2 fallback:',type(exc).__name__,str(exc)[:100],flush=True)
-    # Small exact-key blocks via the documented legacy endpoint; no incomplete response accepted.
+    batches=[days[i:i+31] for i in range(0,len(days),31)]
     def block(batch):
-        q=price_sql(batch)
-        url=DOLT+'/master?'+urllib.parse.urlencode({'q':q})
-        data=json.loads(fetch(url,timeout=40))
-        if data.get('query_execution_status')!='Success': raise ValueError('DoltHub v1 query failed')
-        return data['rows']
+        query=price_sql(batch)
+        try:
+            url=DOLT_V2+'?'+urllib.parse.urlencode({'ref':'master','q':query,'limit':40,'timeout_ms':60000})
+            raw=decode_v2(json.loads(fetch(url,timeout=70)))
+            if not raw: raise ValueError('empty date block')
+            return [{**r,'source':'DoltHub SQL v2'} for r in raw]
+        except (OSError,ValueError,TypeError,KeyError) as e:
+            print('DoltHub v2 fallback:',type(e).__name__,str(e)[:180],flush=True)
+        try:
+            url=DOLT+'/master?'+urllib.parse.urlencode({'q':query})
+            d=json.loads(fetch(url,timeout=40))
+            if d.get('query_execution_status')!='Success': raise ValueError(str(d.get('query_execution_status'))+' '+str(d.get('query_execution_message',''))[:140])
+            if not d.get('rows'): raise ValueError('empty date block')
+            return [{**r,'source':'DoltHub SQL v1'} for r in d['rows']]
+        except (OSError,ValueError,TypeError,KeyError) as e:
+            print('DoltHub v1 block failed:',type(e).__name__,str(e)[:180],flush=True)
+            return None
     raw=[]
+    # Only keep consecutive successful blocks starting at the latest date.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        for records in pool.map(block,[days[i:i+28] for i in range(0,len(days),28)]): raw.extend(records)
+        for records in pool.map(block,batches):
+            if records is None: break
+            raw.extend(records)
     rows=validate_history(raw,today)
-    if len(rows)<70: raise ValueError('incomplete initial history')
-    return [{**r,'source':'DoltHub SQL v1'} for r in indicators(rows)]
+    sources={str(r.get('date'))[:10]:r.get('source','DoltHub SQL') for r in raw}
+    return [{**r,'source':sources.get(r['date'],'DoltHub SQL')} for r in indicators(rows)]
 
 def parse_macro(text,series,today):
     out={}
@@ -355,7 +361,7 @@ def selftest():
             with self.assertRaises(ValueError): decode_v2({'data':{'status':'timeout','rows':[]}})
             days=trading_candidates(dt.date(2026,12,29),7)
             self.assertIn('2026-12-28',days); self.assertNotIn('2026-12-27',days)
-            self.assertIn('FORCE INDEX (PRIMARY)',price_sql(days))
+            self.assertIn("WHERE act_symbol='NVDA' AND date IN",price_sql(days)); self.assertNotIn('FORCE INDEX',price_sql(days))
         def test_history_coverage_and_join(self):
             today=dt.date(2026,12,29); days=trading_candidates(today,50)
             rows=[{'date':d,'open':100,'close':101,'high':103,'low':99,'volume':1000} for d in days]
