@@ -21,9 +21,9 @@ MACROS={'DGS10':('미국 10년물 국채금리','%'),'DEXKOUS':('원/달러 환�
 ZONES={'NVDA':'America/New_York','005930':'Asia/Seoul'}
 
 
-def fetch(url, limit=2_000_000):
+def fetch(url, limit=2_000_000, timeout=25):
     req=urllib.request.Request(url,headers={'User-Agent':'SignalBoard-capstone/1.0 (academic daily data)'} )
-    with urllib.request.urlopen(req,timeout=25) as response:
+    with urllib.request.urlopen(req,timeout=timeout) as response:
         b=response.read(limit+1)
         if len(b)>limit:raise ValueError('response too large')
         return b.decode('utf-8-sig')
@@ -68,14 +68,62 @@ def indicators(rows):
     return out
 
 
-def stock(today):
-    query=f"SELECT date, open, high, low, close, volume FROM ohlcv WHERE act_symbol='NVDA' AND date >= '{today-dt.timedelta(days=180)}' AND date < '{today}' ORDER BY date DESC LIMIT 100"
-    d=json.loads(fetch(DOLT+'?'+urllib.parse.urlencode({'q':query})))
-    if d.get('query_execution_status')!='Success':raise ValueError('query failed')
-    rows=parse_price(d['rows'],today)
-    if len(rows)<21:raise ValueError('insufficient daily history')
-    return indicators(rows)
+DOLT_V2='https://www.dolthub.com/api/v2/databases/post-no-preference/stocks/sql'
+PRICE_FIELDS=('date','open','high','low','close','volume')
 
+def trading_candidates(today,calendar_days=150):
+    return [d.isoformat() for i in range(1,calendar_days+1) if (d:=today-dt.timedelta(days=i)).weekday()<5]
+
+def price_sql(dates):
+    # Exact date keys with NVDA on the composite primary key, not a large range scan.
+    days=','.join("'"+dt.date.fromisoformat(d).isoformat()+"'" for d in dates)
+    return 'SELECT date, open, high, low, close, volume FROM ohlcv FORCE INDEX (PRIMARY) WHERE date IN ('+days+") AND act_symbol='NVDA'"
+
+def decode_v2(payload):
+    d=payload['data']
+    if d.get('status')!='success': raise ValueError('DoltHub v2 query '+str(d.get('status')))
+    names=[c['name'].lower() for c in d['columns']]
+    if not set(PRICE_FIELDS).issubset(names) or len(set(names))!=len(names): raise ValueError('invalid price schema')
+    if any(len(r)!=len(names) for r in d['rows']): raise ValueError('invalid price row')
+    return [dict(zip(names,r)) for r in d['rows']]
+
+def validate_history(raw,today):
+    rows=parse_price(raw,today)
+    if len(rows)<21: raise ValueError('insufficient daily history')
+    dates=[dt.date.fromisoformat(r['date']) for r in rows]
+    if any(d.weekday()>=5 for d in dates) or any((b-a).days>7 for a,b in zip(dates,dates[1:])) or (today-dates[-1]).days>7:
+        raise ValueError('incomplete or stale trading history')
+    # A missing holiday is expected; reject sparse weekday coverage rather than
+    # computing a 20-day indicator from a handful of widely separated observations.
+    elapsed=(dates[-1]-dates[0]).days+1
+    expected=sum((dates[0]+dt.timedelta(days=i)).weekday()<5 for i in range(elapsed))
+    if len(rows)<expected*.90: raise ValueError('sparse trading history')
+    return rows
+
+def stock(today):
+    days=trading_candidates(today)
+    query=price_sql(days)
+    try:
+        url=DOLT_V2+'?'+urllib.parse.urlencode({'ref':'master','q':query,'limit':150,'timeout_ms':60000})
+        raw=decode_v2(json.loads(fetch(url,timeout=70)))
+        rows=validate_history(raw,today)
+        if len(rows)<70: raise ValueError('incomplete initial history')
+        return [{**r,'source':'DoltHub SQL v2'} for r in indicators(rows)]
+    except (OSError,ValueError,TypeError,KeyError) as exc:
+        print('DoltHub v2 fallback:',type(exc).__name__,str(exc)[:100],flush=True)
+    # Small exact-key blocks via the documented legacy endpoint; no incomplete response accepted.
+    def block(batch):
+        q=price_sql(batch)
+        url=DOLT+'/master?'+urllib.parse.urlencode({'q':q})
+        data=json.loads(fetch(url,timeout=40))
+        if data.get('query_execution_status')!='Success': raise ValueError('DoltHub v1 query failed')
+        return data['rows']
+    raw=[]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for records in pool.map(block,[days[i:i+28] for i in range(0,len(days),28)]): raw.extend(records)
+    rows=validate_history(raw,today)
+    if len(rows)<70: raise ValueError('incomplete initial history')
+    return [{**r,'source':'DoltHub SQL v1'} for r in indicators(rows)]
 
 def parse_macro(text,series,today):
     out={}
@@ -261,15 +309,17 @@ def main():
             rows.update({r['date']:r for r in result['rows']})
             result['rows']=sorted(rows.values(),key=lambda r:r['date'])[-130:]
     history,news=daily_news(live,sentiment,prior.get('news_observations',{}),now)
+    joined=merge(market['rows'],macros,news['NVDA'])
+    audit={'price_rows':len(joined),'technical_ready':sum(r.get('volatility20') is not None and r.get('rsi14') is not None and r.get('sma20') is not None for r in joined),'news_joined':sum(r['news'] is not None and r['news'].get('mean') is not None for r in joined),'all_macros_joined':sum(all(r['macro'].get(s) is not None for s in MACROS) for r in joined),'all_features_joined':sum(r.get('volatility20') is not None and r['news'] is not None and r['news'].get('mean') is not None and all(r['macro'].get(s) is not None for s in MACROS) for r in joined)}
     snapshot={'schema':SCHEMA,'generated_at':now.isoformat(),'news_attempted_at':live['attempted_at'],
               'market_source':{'name':'post-no-preference/stocks via DoltHub','url':DOLT_SOURCE,'license':LICENSE,'license_scope':'NVDA price subset and derived technical indicators; adapted/filtered by SignalBoard; no warranty'},
               'macro_source':{'name':'Board of Governors of the Federal Reserve System (US), via FRED or H.10/H.15 release','url':'https://fred.stlouisfed.org/','series':MACROS},
               'news_source':'The GDELT Project (https://www.gdeltproject.org/), FinBERT/KR-FinBERT title scores',
               'stocks':{'NVDA':market},'macros':macros,'news_observations':history,'news_daily':news,
-              'combined':{'NVDA':merge(market['rows'],macros,news['NVDA'])},
+              'combined':{'NVDA':joined},'validation':audit,
               'scope':'Completed US calendar day bars, unadjusted provider close, no trading advice. Combined dates are descriptive, not point-in-time backtest data. No zero imputation. Samsung and VIX external-source display only.'}
     tmp=a.out/'market.tmp';tmp.write_text(json.dumps(snapshot,ensure_ascii=False,allow_nan=False),encoding='utf-8');os.replace(tmp,a.out/'market.json')
-    print(json.dumps({'stocks':{'NVDA':{'status':market['status'],'rows':len(market['rows']),'latest':market['rows'][-1]['date'] if market['rows'] else None,'error':market.get('error')}},'macros':{k:{'status':v['status'],'rows':len(v['rows']),'latest':v['rows'][-1]['date'] if v['rows'] else None,'error':v.get('error')} for k,v in macros.items()},'news_days':{k:len(v) for k,v in news.items()}},ensure_ascii=False))
+    print(json.dumps({'stocks':{'NVDA':{'status':market['status'],'rows':len(market['rows']),'latest':market['rows'][-1]['date'] if market['rows'] else None,'error':market.get('error')}},'macros':{k:{'status':v['status'],'rows':len(v['rows']),'latest':v['rows'][-1]['date'] if v['rows'] else None,'error':v.get('error')} for k,v in macros.items()},'news_days':{k:len(v) for k,v in news.items()},'validation':audit,'latest_price':market['rows'][-1] if market['rows'] else None},ensure_ascii=False))
 
 
 def selftest():
@@ -298,6 +348,22 @@ def selftest():
             h15='<p>Release Date: December 28, 2026</p><table><tr><th>Instruments</th><th>2026<br>Dec<br>21</th><th>2026<br>Dec<br>22</th></tr><tr><td>Treasury constant maturities</td></tr><tr><td>Nominal</td></tr><tr><td>10-year</td><td>5.02</td><td>5.03</td></tr></table>'
             self.assertEqual(parse_release(h15,'DGS10',dt.date(2026,12,29))[-1]['value'],5.03)
             self.assertEqual(macro_reference()['DGS10']['status'],'stale')
+        def test_dolt_v2(self):
+            cols=[{'name':k} for k in PRICE_FIELDS]
+            raw=decode_v2({'data':{'status':'success','columns':cols,'rows':[['2026-12-28','138.65','142.29','137.71','141.85','141866691']]}})
+            self.assertEqual(raw[0]['close'],'141.85')
+            with self.assertRaises(ValueError): decode_v2({'data':{'status':'timeout','rows':[]}})
+            days=trading_candidates(dt.date(2026,12,29),7)
+            self.assertIn('2026-12-28',days); self.assertNotIn('2026-12-27',days)
+            self.assertIn('FORCE INDEX (PRIMARY)',price_sql(days))
+        def test_history_coverage_and_join(self):
+            today=dt.date(2026,12,29); days=trading_candidates(today,50)
+            rows=[{'date':d,'open':100,'close':101,'high':103,'low':99,'volume':1000} for d in days]
+            out=indicators(validate_history(rows,today)); self.assertEqual(out[-1]['date'],'2026-12-28')
+            self.assertEqual(out[-1]['rsi14'],50)
+            joined=merge(out,{},[{'date':'2026-12-28','mean':.2}])
+            self.assertEqual(joined[-1]['news']['mean'],.2); self.assertIsNone(joined[-2]['news'])
+            with self.assertRaises(ValueError): validate_history(rows[::2],today)
         def test_stale(self):
             now=dt.datetime.now(dt.timezone.utc)
             def failed():raise ValueError('x')
