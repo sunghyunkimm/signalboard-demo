@@ -1,0 +1,42 @@
+name: SignalBoard Sprint08 refresh
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,37 * * * *'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: sprint08-pages
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unit tests
+        run: python3 -m unittest -v test_news
+      - name: Build allowlisted public files
+        run: |
+          mkdir -p site
+          cp sprint08.html site/index.html
+          cp index.html site/research.html
+          touch site/.nojekyll
+          python3 collect_news.py --out site/live.json
+          test "$(find site -type f | wc -l)" -eq 4
+          grep -qF "connect-src 'none'" site/research.html
+          ! grep -qF "window.__SIGNALBOARD_RESEARCH__=" site/research.html
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+          retention-days: 1
+      - uses: actions/deploy-pages@v4
+        id: deployment
