@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 22
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.retry_deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,5 +68,14 @@ jobs:
         with:
           path: site
           retention-days: 1
+      - name: Wait for Pages artifact indexing
+        run: sleep 15
       - uses: actions/deploy-pages@v4
         id: deployment
+        continue-on-error: true
+      - name: Wait before retrying transient Pages publication
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 20
+      - uses: actions/deploy-pages@v4
+        id: retry_deployment
+        if: steps.deployment.outcome == 'failure'
