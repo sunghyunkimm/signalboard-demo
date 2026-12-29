@@ -1,4 +1,4 @@
-name: SignalBoard Sprint08 refresh
+name: SignalBoard Sprint09 news + sentiment
 on:
   workflow_dispatch:
   schedule:
@@ -13,7 +13,7 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 22
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -22,15 +22,25 @@ jobs:
         with:
           persist-credentials: false
       - name: Unit tests
-        run: python3 -m unittest -v test_news test_bulk test_window
+        run: |
+          python3 -m unittest -v test_news test_bulk test_window
+          python3 sentiment_news.py --self-test
+      - name: Prepare CPU inference (free standard runner)
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          python3 -m venv .nlp
+          .nlp/bin/python -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch==2.8.0
+          .nlp/bin/python -m pip install --disable-pip-version-check transformers==4.57.3
       - name: Build allowlisted public files
         run: |
           mkdir -p site
-          cp sprint08.html site/index.html
+          cp sprint09.html site/index.html
           cp index.html site/research.html
           touch site/.nojekyll
-          python3 window_news.py --out site/live.json
-          test "$(find site -type f | wc -l)" -eq 4
+          if test -x .nlp/bin/python; then PY=.nlp/bin/python; else PY=python3; fi
+          HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sentiment_news.py --out site
+          test "$(find site -type f | wc -l)" -eq 5
           grep -qF "connect-src 'none'" site/research.html
           ! grep -qF "window.__SIGNALBOARD_RESEARCH__=" site/research.html
       - uses: actions/configure-pages@v5
