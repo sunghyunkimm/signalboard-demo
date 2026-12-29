@@ -52,7 +52,9 @@ def price_history(k,s,recent,today):
                     if len(a)==6 and re.fullmatch(r'\d{8}',a[0]):raw.append(dict(zip(market.PRICE_FIELDS,[a[0][:4]+'-'+a[0][4:6]+'-'+a[0][6:]]+a[1:])))
             else:
                 code={'SPX':'^spx','IXIC':'^ndq'}[k];url='https://stooq.com/q/d/l/?'+urllib.parse.urlencode({'s':code,'i':'d','d1':(today-dt.timedelta(days=400)).strftime('%Y%m%d'),'d2':today.strftime('%Y%m%d')})
-                raw=[{x.lower():v for x,v in r.items()} for r in csv.DictReader(io.StringIO(market.fetch(url,timeout=20)))]
+                reader=csv.DictReader(io.StringIO(market.fetch(url,timeout=20)))
+                if not reader.fieldnames or not {'date','open','high','low','close'}.issubset({x.lower() for x in reader.fieldnames if isinstance(x,str)}):raise ValueError('invalid Stooq CSV header')
+                raw=[{x.lower():v for x,v in r.items() if isinstance(x,str)} for r in reader if None not in r]
             if k in INDEX:
                 for r in raw:
                     try:market.finite(r.get('volume'))
@@ -61,10 +63,18 @@ def price_history(k,s,recent,today):
                 for r in market.parse_price(raw[i:i+90],today):p[r['date']]=r
             if not p:raise ValueError('no valid price rows')
         except (OSError,ValueError,KeyError,TypeError,ET.ParseError) as e:error=type(e).__name__
+            if k in INDEX and k not in KR:
+                try:
+                    series={'SPX':'SP500','IXIC':'NASDAQCOM'}[k];url=market.FRED+'?'+urllib.parse.urlencode({'id':series,'cosd':(today-dt.timedelta(days=400)).isoformat(),'coed':today.isoformat()})
+                    rows=market.parse_macro(market.fetch(url,timeout=20),series,today)
+                    if not rows:raise ValueError('no FRED index closes')
+                    p={r['date']:{'date':r['date'],'close':r['value'],'volume':0,'open':None,'high':None,'low':None} for r in rows if r['date']<today.isoformat()};error=None
+                    s={**s,'close_only':True}
+                except (OSError,KeyError,ValueError,TypeError) as e:error=type(e).__name__
     else:
         for r in recent.get('rows',[]):p[r['date']]={x:r[x] for x in market.PRICE_FIELDS}
         candidates=market.trading_candidates(today,calendar_days=360)
-        days=list(dict.fromkeys(candidates[:7]+[x for x in candidates if x<(min(p) if p else today.isoformat())][:124 if len(p)<90 else 31]))
+        days=list(dict.fromkeys(candidates[:7]+[x for x in candidates if x<(min(p) if p else today.isoformat())][:93 if len(p)<90 else 31]))
         for i in range(0,len(days),31):
             sql=market.price_sql(days[i:i+31]).replace("act_symbol='NVDA'","act_symbol='"+k+"'")
             try:
@@ -73,7 +83,7 @@ def price_history(k,s,recent,today):
                 for r in market.parse_price(raw,today):p[r['date']]=r
                 if not raw and i==0 and not p:raise ValueError('no data')
             except (OSError,ValueError,KeyError,TypeError) as e:error=type(e).__name__;break
-    return {'prices':dict(sorted(p.items())[-260:]),'price_error':error,'days':s.get('days',{}),'ledger':s.get('ledger',{}),'source':source(k)}
+    return {'prices':dict(sorted(p.items())[-260:]),'price_error':error,'days':s.get('days',{}),'ledger':s.get('ledger',{}),'source':'FRED index close only (no OHLC)' if s.get('close_only') else source(k)}
 def collect(out,work):
     import bulk_news as bulk
     import sentiment_news as sn
@@ -125,7 +135,7 @@ def evaluate(out,work):
         risk.PRICE=[f for f in original[1] if k not in INDEX or f!='volume_ratio'];risk.BASE=risk.PRICE+[f for f in original[2] if f not in original[1]];risk.FEATURES={'price_only':risk.PRICE,'baseline':risk.BASE,'proposed':risk.BASE+risk.NEWS}
         raw=list(s['prices'].values());session=risk.schedule(min(s['prices']),max(s['prices'])) if raw else None
         valid=set(session[session.market_close<=pd.Timestamp(now)].index.strftime('%Y-%m-%d')) if session is not None else set()
-        raw=[r for r in raw if r['date'] in valid];f=risk.build_prices(raw);pf=bt.stock_frame(raw);ledger=s['ledger'];risk.mature(ledger,f)
+        raw=[r for r in raw if r['date'] in valid];f=risk.build_prices(raw);pf=bt.stock_frame([r for r in raw if r.get('open') is not None]);ledger=s['ledger'];risk.mature(ledger,f)
         seen=set();obs=[]
         for day,e in sorted(s['days'].items()):
             if e.get('status')!='ok':continue
@@ -154,7 +164,7 @@ def render(out,d):
         s+='<section data-ticker="'+k+'" hidden><div class="panel"><h2>'+k+'</h2><a href="multi.html?ticker='+k+'">기존 종목별 분석 보기</a></div></section>'
     for k,z in d['stocks'].items():
         c=z['coverage'];days=z['days'];ok=[(day,e) for day,e in sorted(days.items(),reverse=True) if e.get('status') in ('ok','partial')];rec=z.get('latest_snapshot') or {};pred=rec.get('forecasts',{})
-        s+='<section data-ticker="'+k+'" hidden><div class="panel"><h2>'+k+' · '+SYMBOLS[k]+'</h2><p>'+group(k)+' · '+esc(z['source'])+' · 최근 거래일 '+esc(z.get('latest_price_date') or '미수집')+(' · 지수 가상 비교: 직접 매매 불가, 거래량 피처 제외' if k in INDEX else '')+'</p><div class="cards">'+''.join('<div class="card">'+label+'<strong>'+str(c[field])+'</strong></div>' for field,label in [('prices','가격 거래일'),('sample_days','완료 뉴스 표본일'),('scored','분석 기사 관측'),('paired_rows','정식 학습 표본 / 100')])+'</div><p>가격 수집 오류 '+esc(z.get('price_error') or '없음')+'</p></div>'
+        s+='<section data-ticker="'+k+'" hidden><div class="panel"><h2>'+k+' · '+SYMBOLS[k]+'</h2><p>'+group(k)+' · '+esc(z['source'])+' · 최근 거래일 '+esc(z.get('latest_price_date') or '미수집')+(' · 지수 가상 비교: 직접 매매 불가, 거래량 피처 제외. 종가 전용 데이터는 시가 백테스트 보류' if k in INDEX else '')+'</p><div class="cards">'+''.join('<div class="card">'+label+'<strong>'+str(c[field])+'</strong></div>' for field,label in [('prices','가격 거래일'),('sample_days','완료 뉴스 표본일'),('scored','분석 기사 관측'),('paired_rows','정식 학습 표본 / 100')])+'</div><p>가격 수집 오류 '+esc(z.get('price_error') or '없음')+'</p></div>'
         s+='<div class="panel"><h2>뉴스 감성 지수</h2><p>고정 GDELT 표본의 제목만 분석 (영문 16·18 UTC, 국문 05·06 UTC). 4/4 완료 표본만 학습에 사용. 0건이면 점수 미표시. 한국어 원문 제목이 있을 때만 KR-FinBERT 사용.</p><div class="tablewrap"><table><thead><tr><th>관측일 (UTC)</th><th>평균 감성 (-1~+1)</th><th>기사</th><th>영문</th><th>국문</th><th>표본</th></tr></thead><tbody>'
         for day,e in ok[:15]:
             vals=list(e.get('scores',{}).values());lc=e.get('language_counts',{});s+='<tr><td>'+day+'</td><td>'+num(statistics.mean(vals) if vals else None)+'</td><td>'+str(len(vals))+'</td><td>'+str(lc.get('English',0))+'</td><td>'+str(lc.get('Korean',0))+'</td><td>'+str(e.get('batches',0))+'/4</td></tr>'
