@@ -8,6 +8,8 @@ import argparse, csv, datetime as dt, io, json, math, os, re, statistics, urllib
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from urllib.error import HTTPError
+from html.parser import HTMLParser
+from concurrent.futures import ThreadPoolExecutor
 
 SCHEMA='signalboard-market-v1'
 BASE='https://sunghyunkimm.github.io/signalboard-demo/'
@@ -67,7 +69,7 @@ def indicators(rows):
 
 
 def stock(today):
-    query="SELECT date, open, high, low, close, volume FROM ohlcv WHERE act_symbol='NVDA' ORDER BY date DESC LIMIT 100"
+    query=f"SELECT date, open, high, low, close, volume FROM ohlcv WHERE act_symbol='NVDA' AND date >= '{today-dt.timedelta(days=180)}' AND date < '{today}' ORDER BY date DESC LIMIT 100"
     d=json.loads(fetch(DOLT+'?'+urllib.parse.urlencode({'q':query})))
     if d.get('query_execution_status')!='Success':raise ValueError('query failed')
     rows=parse_price(d['rows'],today)
@@ -86,12 +88,81 @@ def parse_macro(text,series,today):
     return sorted(out.values(),key=lambda r:r['date'])[-130:]
 
 
+class ReleaseTable(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True); self.rows=[]; self.row=None; self.cell=None; self.text=[]
+    def handle_starttag(self,tag,attrs):
+        if tag=='tr': self.row=[]
+        elif tag in ('td','th') and self.row is not None: self.cell=[]
+        elif tag=='br' and self.cell is not None: self.cell.append(' ')
+    def handle_data(self,data):
+        self.text.append(data)
+        if self.cell is not None: self.cell.append(data)
+    def handle_endtag(self,tag):
+        if tag in ('td','th') and self.cell is not None and self.row is not None:
+            self.row.append(' '.join(''.join(self.cell).split())); self.cell=None
+        elif tag=='tr' and self.row is not None:
+            self.rows.append(self.row); self.row=None; self.cell=None
+
+H10='https://www.federalreserve.gov/releases/H10/current/default.htm'
+H15='https://www.federalreserve.gov/releases/h15/'
+
+def parse_release(html,series,today):
+    parser=ReleaseTable(); parser.feed(html)
+    full=' '.join(parser.text)
+    match=re.search(r'Release Date:\s*(?:[A-Za-z]+,\s*)?([A-Za-z]+\s+\d{1,2},\s*\d{4})',full,re.I)
+    if not match: raise ValueError('release date missing')
+    release=dt.datetime.strptime(match.group(1),'%B %d, %Y').date()
+    if release>today: raise ValueError('future release')
+    dates=[]; values=None; nominal=False
+    for row in parser.rows:
+        if not row: continue
+        first=row[0].upper()
+        if series=='DGS10':
+            if first.startswith('INSTRUMENTS'):
+                dates=[]
+                for cell in row[1:]:
+                    m=re.search(r'(\d{4})\s+([A-Za-z]{3})\.?\s+(\d{1,2})',cell)
+                    if m: dates.append(dt.datetime.strptime(' '.join(m.groups()),'%Y %b %d').date())
+            if first.startswith('TREASURY CONSTANT MATURITIES'): nominal=True
+            if first.startswith('INFLATION INDEXED'): nominal=False
+            if nominal and first=='10-YEAR': values=row[1:]; break
+        else:
+            if first=='COUNTRY':
+                dates=[]
+                for cell in row[2:]:
+                    m=re.search(r'([A-Za-z]{3})\.?\s+(\d{1,2})',cell)
+                    if m:
+                        d=dt.datetime.strptime(f'{release.year} '+ ' '.join(m.groups()),'%Y %b %d').date()
+                        if d>release: d=d.replace(year=d.year-1)
+                        dates.append(d)
+            if (series=='DEXKOUS' and 'SOUTH KOREA' in first) or (series=='DTWEXBGS' and 'BROAD' in first and len(row)>1 and 'JAN06' in row[1].upper()):
+                values=row[2:]; break
+    if not dates or values is None or len(values)!=len(dates): raise ValueError('unexpected release table format')
+    out=[]
+    for day,v in zip(dates,values):
+        try:
+            n=finite(v)
+            if day<=release and n>0: out.append({'date':day.isoformat(),'value':n,'source':H15 if series=='DGS10' else H10})
+        except (TypeError,ValueError): pass
+    if not out: raise ValueError('empty release table')
+    return out
+
 def macro(series,today):
     url=FRED+'?'+urllib.parse.urlencode({'id':series,'cosd':(today-dt.timedelta(days=180)).isoformat(),'coed':today.isoformat()})
-    rows=parse_macro(fetch(url),series,today)
-    if not rows:raise ValueError('empty macro series')
-    return rows
+    try:
+        rows=parse_macro(fetch(url),series,today)
+        if not rows: raise ValueError('empty macro series')
+        return [{**r,'source':'https://fred.stlouisfed.org/series/'+series} for r in rows]
+    except (OSError,ValueError,TypeError,KeyError):
+        return parse_release(fetch(H15 if series=='DGS10' else H10),series,today)
 
+# Verified reference observations from the Board's 2026-12-28 official release.
+# Used only if no previous data exists; never counted as an automatic fetch.
+def macro_reference():
+    dates=['2026-12-21','2026-12-22','2026-12-23','2026-12-24']
+    values={'DGS10':[5.02,5.02,5.03,5.04],'DEXKOUS':[1334.45,1336.92,1339.2,1333.06],'DTWEXBGS':[125.6953,125.6654,125.7082,125.3748]}
+    return {s:{'status':'stale','checked_at':None,'rows':[{'date':d,'value':v,'source':H15 if s=='DGS10' else H10,'reference_only':True} for d,v in zip(dates,vs)]} for s,vs in values.items()}
 
 def refresh(name,prior,collect,now):
     old=prior.get(name,{})
@@ -178,12 +249,21 @@ def main():
     except (OSError,ValueError,TypeError):prior={}
     if prior.get('schema')!=SCHEMA:prior={}
     live=json.loads((a.out/'live.json').read_text());sentiment=json.loads((a.out/'sentiment.json').read_text())
-    market=refresh('NVDA',prior.get('stocks',{}),lambda:stock(today),now)
-    macros={s:refresh(s,prior.get('macros',{}),lambda s=s:macro(s,today),now) for s in MACROS}
+    cached_macros={**macro_reference(),**{k:v for k,v in prior.get('macros',{}).items() if v.get('rows')}}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        price_job=pool.submit(refresh,'NVDA',prior.get('stocks',{}),lambda:stock(today),now)
+        macro_jobs={s:pool.submit(refresh,s,cached_macros,lambda s=s:macro(s,today),now) for s in MACROS}
+        market=price_job.result()
+        macros={s:j.result() for s,j in macro_jobs.items()}
+    for s,result in macros.items():
+        if result['status']=='ok':
+            rows={r['date']:r for r in cached_macros[s]['rows']}
+            rows.update({r['date']:r for r in result['rows']})
+            result['rows']=sorted(rows.values(),key=lambda r:r['date'])[-130:]
     history,news=daily_news(live,sentiment,prior.get('news_observations',{}),now)
     snapshot={'schema':SCHEMA,'generated_at':now.isoformat(),'news_attempted_at':live['attempted_at'],
               'market_source':{'name':'post-no-preference/stocks via DoltHub','url':DOLT_SOURCE,'license':LICENSE,'license_scope':'NVDA price subset and derived technical indicators; adapted/filtered by SignalBoard; no warranty'},
-              'macro_source':{'name':'Board of Governors of the Federal Reserve System (US), via FRED','url':'https://fred.stlouisfed.org/','series':MACROS},
+              'macro_source':{'name':'Board of Governors of the Federal Reserve System (US), via FRED or H.10/H.15 release','url':'https://fred.stlouisfed.org/','series':MACROS},
               'news_source':'The GDELT Project (https://www.gdeltproject.org/), FinBERT/KR-FinBERT title scores',
               'stocks':{'NVDA':market},'macros':macros,'news_observations':history,'news_daily':news,
               'combined':{'NVDA':merge(market['rows'],macros,news['NVDA'])},
@@ -211,6 +291,13 @@ def selftest():
         def test_join(self):
             result=merge([{'date':'2026-01-02'}],{'DGS10':{'rows':[{'date':'2026-01-01','value':4},{'date':'2026-01-03','value':5}]}},[])
             self.assertEqual(result[0]['macro']['DGS10']['value'],4);self.assertIsNone(result[0]['news'])
+        def test_official_release(self):
+            html='<p>Release Date: December 28, 2026</p><table><tr><th>COUNTRY</th><th>CURRENCY</th><th>Dec. 21</th><th>Dec. 22</th></tr><tr><td>SOUTH KOREA</td><td>WON</td><td>1334.45</td><td>ND</td></tr><tr><td>1) BROAD</td><td>JAN06=100</td><td>125.69</td><td>125.66</td></tr></table>'
+            self.assertEqual(parse_release(html,'DEXKOUS',dt.date(2026,12,29))[0]['value'],1334.45)
+            self.assertEqual(len(parse_release(html,'DTWEXBGS',dt.date(2026,12,29))),2)
+            h15='<p>Release Date: December 28, 2026</p><table><tr><th>Instruments</th><th>2026<br>Dec<br>21</th><th>2026<br>Dec<br>22</th></tr><tr><td>Treasury constant maturities</td></tr><tr><td>Nominal</td></tr><tr><td>10-year</td><td>5.02</td><td>5.03</td></tr></table>'
+            self.assertEqual(parse_release(h15,'DGS10',dt.date(2026,12,29))[-1]['value'],5.03)
+            self.assertEqual(macro_reference()['DGS10']['status'],'stale')
         def test_stale(self):
             now=dt.datetime.now(dt.timezone.utc)
             def failed():raise ValueError('x')
