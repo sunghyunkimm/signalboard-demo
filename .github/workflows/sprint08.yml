@@ -1,4 +1,4 @@
-name: SignalBoard Sprint11 market + risk
+name: SignalBoard Sprint12 archive + SHAP
 on:
   workflow_dispatch:
   schedule:
@@ -41,6 +41,8 @@ jobs:
           python3 -m venv .risk
           .risk/bin/python -m pip install --disable-pip-version-check lightgbm==4.7.0 scikit-learn==1.8.0 "pandas>=2.2,<3" "pandas-market-calendars>=5,<6"
           .risk/bin/python risk_engine.py --self-test
+          python3 -m py_compile sprint12.py
+          .risk/bin/python sprint12.py test
       - name: Build allowlisted public files
         run: |
           mkdir -p site
@@ -52,7 +54,11 @@ jobs:
           HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sentiment_news.py --out site
           python3 market_data.py --out site
           .risk/bin/python risk_engine.py --out site
-          test "$(find site -type f | wc -l)" -eq 9
+          HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sprint12.py collect --out site
+          .risk/bin/python sprint12.py report --out site
+          test "$(find site -type f | wc -l)" -eq 12
+          for f in history.json explain.json explain.html; do test -s "site/$f"; done
+          grep -qF 'href="explain.html"' site/risk.html
           test -s site/risk.json && test -s site/risk.html
           grep -qF 'href="risk.html"' site/index.html
           grep -qF "connect-src 'none'" site/research.html
