@@ -41,12 +41,18 @@ def prior():
 def price_history(k,s,recent,today):
     import xml.etree.ElementTree as ET
     import csv
+    import urllib.request
     p=dict(s.get('prices',{}));error=None
     if k in KR or k in INDEX:
         try:
             if k in KR:
                 url='https://fchart.stock.naver.com/sise.nhn?'+urllib.parse.urlencode({'symbol':k,'timeframe':'day','count':260,'requestType':0})
-                root=ET.fromstring(market.fetch(url,timeout=20));raw=[]
+                req=urllib.request.Request(url,headers={'User-Agent':'SignalBoard-capstone/1.0 (academic daily data)'})
+                with urllib.request.urlopen(req,timeout=20) as resp:blob=resp.read(2_000_001)
+                if len(blob)>2_000_000:raise ValueError('response too large')
+                try:xml_text=blob.decode('utf-8-sig')
+                except UnicodeDecodeError:xml_text=blob.decode('cp949')
+                root=ET.fromstring(xml_text);raw=[]
                 for item in root.findall('.//item'):
                     a=item.get('data','').split('|')
                     if len(a)==6 and re.fullmatch(r'\d{8}',a[0]):raw.append(dict(zip(market.PRICE_FIELDS,[a[0][:4]+'-'+a[0][4:6]+'-'+a[0][6:]]+a[1:])))
