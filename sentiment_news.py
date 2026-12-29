@@ -195,7 +195,10 @@ def main():
     prior=get_prior(bulk.OLD)
     # First Sprint09 execution reprocesses the bounded three-hour sample for titles.
     s_prior=get_prior(OLD)
-    if s_prior.get('schema')!=SCHEMA:prior.pop('scope_id',None)
+    if (s_prior.get('schema')!=SCHEMA or
+        any(m.get('status')=='unavailable' for m in s_prior.get('models',{}).values()) or
+        (s_prior.get('observed_count',0)>0 and not s_prior.get('scored_count',0))):
+        prior.pop('scope_id',None)
     live,titles=collect_with_titles(prior)
     sentiment=analyze(live,titles,s_prior)
     write_json(a.out/'live.json',live);write_json(a.out/'sentiment.json',sentiment)
