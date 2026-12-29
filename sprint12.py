@@ -59,25 +59,57 @@ def get_prices(h,m,today):
             print('archive price blocked:',type(e).__name__,flush=True);break
     h['prices']={d:p[d] for d in sorted(p)[-260:]}
 
+def official_macro(key,today,start):
+    if key=='DGS10':
+        import xml.etree.ElementTree as ET
+        out={}
+        for year in range(today.year,dt.date.fromisoformat(start).year-1,-1):
+            url='https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml?'+urllib.parse.urlencode({'data':'daily_treasury_yield_curve','field_tdr_date_value':year})
+            try:root=ET.fromstring(market.fetch(url,limit=4_000_000,timeout=30))
+            except (OSError,ValueError,ET.ParseError):continue
+            for row in root.iter():
+                if row.tag.split('}')[-1]!='properties':continue
+                fields={x.tag.split('}')[-1]:x.text for x in row}
+                try:
+                    day=dt.date.fromisoformat(fields['NEW_DATE'][:10]);v=float(fields['BC_10YEAR'])
+                    if start<=day.isoformat()<=today.isoformat() and math.isfinite(v) and v>0:out[day.isoformat()]=v
+                except (KeyError,ValueError,TypeError):continue
+        return out,'US Treasury daily par 10Y XML (same CMT source as H.15)'
+    url={'DEXKOUS':'https://www.federalreserve.gov/Releases/H10/Hist/dat00_ko.htm','DTWEXBGS':'https://www.federalreserve.gov/releases/h10/summary/jrxwtfb_nb.htm'}[key]
+    parser=market.ReleaseTable();parser.feed(market.fetch(url,limit=5_000_000,timeout=30));out={}
+    for row in parser.rows:
+        if len(row)!=2:continue
+        try:
+            day=dt.datetime.strptime(row[0],'%d-%b-%y').date().isoformat();v=float(row[1].replace(',',''))
+            if start<=day<=today.isoformat() and math.isfinite(v) and v>0:out[day]=v
+        except (ValueError,TypeError):continue
+    return out,url
+
 def get_macros(h,m,today):
-    # Revised FRED observations, not vintage data. Retrospective experiment only;
-    # impose a 10-day lag but do not claim it guarantees point-in-time availability.
-    if h.get('macro_attempt_date')==today.isoformat():return
-    start=(today-dt.timedelta(days=400)).isoformat()
+    # Revised historical values, not a point-in-time vintage. 10-day lag, separate experiment.
+    if h.get('macro_attempt_date')==today.isoformat() and h.get('macro_sources'):return
+    start=(today-dt.timedelta(days=400)).isoformat();sources={}
     for key in market.MACROS:
         rows={r['date']:r['value'] for r in m['macros'].get(key,{}).get('rows',[]) if not r.get('reference_only')}
         rows.update(h['macros'].get(key,{}))
         try:
-            url=market.FRED+'?'+urllib.parse.urlencode({'id':key,'cosd':start,'coed':today.isoformat()})
-            import csv
-            for r in csv.DictReader(io.StringIO(market.fetch(url,timeout=25))):
-                try:
-                    day=dt.date.fromisoformat(r.get('observation_date') or r.get('DATE'));v=float(r[key])
-                    if day<=today and math.isfinite(v) and v>0:rows[day.isoformat()]=v
-                except (KeyError,TypeError,ValueError):continue
-        except (OSError,ValueError,TypeError) as e:print('historical FRED',key,type(e).__name__,flush=True)
+            official,source=official_macro(key,today,start)
+            if len(official)<50:raise ValueError('insufficient official historical rows')
+            rows.update(official);sources[key]=source;print('official macro',key,len(official),flush=True)
+        except Exception as e:
+            print('official macro unavailable',key,type(e).__name__,flush=True)
+            try:
+                url=market.FRED+'?'+urllib.parse.urlencode({'id':key,'cosd':start,'coed':today.isoformat()})
+                import csv
+                for r in csv.DictReader(io.StringIO(market.fetch(url,timeout=15))):
+                    try:
+                        day=dt.date.fromisoformat(r.get('observation_date') or r.get('DATE'));v=float(r[key])
+                        if day<=today and math.isfinite(v) and v>0:rows[day.isoformat()]=v
+                    except (KeyError,TypeError,ValueError):continue
+                sources[key]='FRED graph CSV'
+            except (OSError,ValueError,TypeError) as err:print('historical FRED',key,type(err).__name__,flush=True);sources[key]='cached only'
         h['macros'][key]=dict(sorted(rows.items())[-400:])
-    h['macro_attempt_date']=today.isoformat()
+    h['macro_attempt_date']=today.isoformat();h['macro_sources']=sources
 
 def collect(out):
     import bulk_news as bulk
@@ -113,7 +145,7 @@ def collect(out):
         if failure and rs:days[day]={'status':'retry','attempt_date':today.isoformat(),'batches':2,'error':failure};continue
         vals={k:float(p['score']) for (d,k,_),p in zip(flat,predictions) if d==day}
         days[day]={'status':'ok','batches':2,'scores':vals,'count':len(vals),'model':sn.MODELS['English'],'revision':next((p['revision'] for (d,_,_),p in zip(flat,predictions) if d==day),None)}
-    h['days']={d:days[d] for d in sorted(days)[-300:]};h['generated_at']=now.isoformat();h['source']='GDELT GKG archived 16:00/18:00 UTC files, NVDA title match, English only; DoltHub OHLCV CC BY-SA 4.0; Federal Reserve via FRED revised history.'
+    h['days']={d:days[d] for d in sorted(days)[-300:]};h['generated_at']=now.isoformat();h['source']='GDELT GKG archived 16:00/18:00 UTC files, NVDA title match, English only; DoltHub OHLCV CC BY-SA 4.0; Federal Reserve H10 / US Treasury CMT / FRED revised history.'
     dump(out/'history.json',h);print('Sprint12 archive',json.dumps({'attempted_dates':len(todo),'completed_dates':sum(v['status']=='ok' for v in days.values()),'scored':sum(v.get('count',0) for v in days.values()),'price_rows':len(h['prices']),'macro_rows':{k:len(v) for k,v in h['macros'].items()},'rate_limited':stopped},ensure_ascii=False),flush=True)
 
 def contributions(model,X):
@@ -176,17 +208,17 @@ def report(out):
     raw=list(h['prices'].values());sessions=set(r.schedule(min(h['prices']),max(h['prices'])).index.strftime('%Y-%m-%d')) if raw else set()
     invalid=sum(x['date'] not in sessions for x in raw);hf=r.build_prices([x for x in raw if x['date'] in sessions]);rows,news_ready=archive_rows(h,hf)
     historical=explain(rows,['baseline','proposed'],100)
-    d={'schema':'signalboard-shap-v1','generated_at':dt.datetime.now(dt.timezone.utc).isoformat(),'price_only':price,'prospective':live,'historical':historical,'coverage':{'price_rows':len(raw),'invalid_non_session':invalid,'sample_days':sum(v['status']=='ok' for v in h['days'].values()),'scored_titles':sum(v.get('count',0) for v in h['days'].values()),'failed_days':sum(v['status']=='retry' for v in h['days'].values()),'news_ready':news_ready,'paired_ready':len(rows),'macro_rows':{k:len(v) for k,v in h['macros'].items()}}}
+    d={'schema':'signalboard-shap-v1','generated_at':dt.datetime.now(dt.timezone.utc).isoformat(),'price_only':price,'prospective':live,'historical':historical,'coverage':{'price_rows':len(raw),'invalid_non_session':invalid,'sample_days':sum(v['status']=='ok' for v in h['days'].values()),'scored_titles':sum(v.get('count',0) for v in h['days'].values()),'failed_days':sum(v['status']=='retry' for v in h['days'].values()),'news_ready':news_ready,'paired_ready':len(rows),'macro_rows':{k:len(v) for k,v in h['macros'].items()},'macro_sources':h.get('macro_sources',{})}}
     dump(out/'explain.json',d);render(out,d);print('Sprint12 report',json.dumps({'coverage':d['coverage'],'historical_status':historical['experiment'],'price_shap':price['models']},ensure_ascii=False),flush=True)
 
 def render(out,d):
     escape=lambda x:html.escape(str(x),quote=True)
     num=lambda x:'—' if x is None else f'{x:.3f}'
     c=d['coverage'];page='''<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalBoard — SHAP 분석</title><style>*{box-sizing:border-box}body{margin:0;background:#f5f7f8;color:#24323c;font:14px/1.65 system-ui,sans-serif}header{background:white;border-bottom:1px solid #dce3e7;padding:16px 24px;display:flex;gap:24px;flex-wrap:wrap}header b{font-size:20px}nav{display:flex;gap:18px;flex-wrap:wrap}a{color:#285779;text-decoration:none}main{max-width:1120px;margin:auto;padding:22px}h1{margin:0;font-size:28px}h2{font-size:19px;margin-top:0}p{color:#586a77}.panel{background:white;border:1px solid #dce3e7;border-radius:9px;padding:18px;margin:14px 0}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}.card{border:1px solid #dce3e7;padding:12px;border-radius:7px}.card strong{display:block;font-size:25px}.muted{color:#60727e}.tablewrap{overflow:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{border-bottom:1px solid #edf0f2;padding:8px;text-align:right;white-space:nowrap}td:first-child,th:first-child{text-align:left}.track{height:9px;background:#edf1f4;border-radius:3px;min-width:100px}.bar{height:100%;border-radius:3px;background:#3b779e}.pos{background:#b9554b}.neg{background:#398775}@media(max-width:640px){main{padding:14px}header{padding:14px}}</style><header><b>SignalBoard.</b><nav><a href="./">시장 개요</a><a href="news.html">뉴스 감성</a><a href="risk.html">AI 리스크 예측</a><a href="explain.html">SHAP 분석</a><a href="research.html">과거 연구</a></nav></header><main><h1>예측 근거 및 과거 뉴스 실험</h1><p>NVDA · LightGBM TreeSHAP · Sprint 12</p>'''
-    page+='<p>자동 생성 '+escape(d['generated_at'])+'</p><section class="panel"><h2>과거 데이터 확보 현황</h2><div class="cards">'+''.join('<div class="card"><span>'+label+'</span><strong>'+str(c[k])+'</strong></div>' for k,label in [('price_rows','가격 관측일'),('sample_days','뉴스 아카이브 완료일'),('scored_titles','FinBERT 분석 기사'),('news_ready','뉴스 피처 결합일'),('paired_ready','가격·거시·감성 결합일'),('failed_days','재시도 대상일')])+'</div><p>고정 2개 GDELT 시점의 영문 뉴스 표본, 기사 제목만 분석. 전체 언론사·전체 뉴스가 아닙니다. 재시도 또는 미관측은 0점으로 대체하지 않습니다. 거시 관측값 수: '+escape(c['macro_rows'])+' · 비거래일 가격 제외 '+str(c['invalid_non_session'])+'건.</p></section>'
+    page+='<p>자동 생성 '+escape(d['generated_at'])+'</p><section class="panel"><h2>과거 데이터 확보 현황</h2><div class="cards">'+''.join('<div class="card"><span>'+label+'</span><strong>'+str(c[k])+'</strong></div>' for k,label in [('price_rows','가격 관측일'),('sample_days','뉴스 아카이브 완료일'),('scored_titles','FinBERT 분석 기사'),('news_ready','뉴스 피처 결합일'),('paired_ready','가격·거시·감성 결합일'),('failed_days','재시도 대상일')])+'</div><p>고정 2개 GDELT 시점의 영문 뉴스 표본, 기사 제목만 분석. 전체 언론사·전체 뉴스가 아닙니다. 재시도 또는 미관측은 0점으로 대체하지 않습니다. 거시 관측값 수: '+escape(c['macro_rows'])+' · '+escape(c.get('macro_sources',{}))+' · 비거래일 가격 제외 '+str(c['invalid_non_session'])+'건.</p></section>'
     for key,label in [('historical','과거 자료 재학습 · Baseline vs Proposed'),('prospective','실제 운영 시점 모델'),('price_only','가격만 사용한 탐색 모델')]:
         block=d[key];e=block['experiment'];page+='<section class="panel"><h2>'+label+'</h2><p>유효 표본 '+str(e['eligible_rows'])+' / 최소 '+str(e['required_rows'])+' · '+('학습 완료' if e['status']=='ready' else '비교 보류: '+escape(e.get('reason','')))+'</p>'
-        if key=='historical':page+='<p>후향적 복원 실험: FRED 최신 수정값에 10일 지연 적용. 공표 당시 빈티지가 아니므로 실운영 검증이나 엄격한 백테스트가 아닙니다. 실시간 발행 원장에 합치지 않습니다.</p>'
+        if key=='historical':page+='<p>후향적 복원 실험: 공식 과거 거시 시계열 최신 수정값에 10일 지연 적용. 공표 당시 빈티지가 아니므로 실운영 검증이나 엄격한 백테스트가 아닙니다. 실시간 발행 원장에 합치지 않습니다.</p>'
         for name,v in block['models'].items():
             met=e['models'][name]['test'];page+='<h3>'+escape(name)+'</h3><p>F1 '+num(met['f1'])+' · ROC-AUC '+num(met['auc'])+' · Accuracy '+num(met['accuracy'])+' · Test n '+str(met['n'])+' · 모델 '+v['model_id']+'</p><h4>테스트 구간 전역 중요도 (평균 |SHAP|)</h4>'
             factors=v['global_test'];mx=max((x['mean_abs_shap'] for x in factors),default=0) or 1
