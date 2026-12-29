@@ -1,4 +1,4 @@
-name: SignalBoard Sprint09 news + sentiment
+name: SignalBoard Sprint10 market + news
 on:
   workflow_dispatch:
   schedule:
@@ -28,6 +28,7 @@ jobs:
         run: |
           python3 -m unittest -v test_news test_bulk test_window
           python3 sentiment_news.py --self-test
+          python3 market_data.py --self-test
       - name: Prepare CPU inference (free standard runner)
         continue-on-error: true
         timeout-minutes: 8
@@ -38,12 +39,14 @@ jobs:
       - name: Build allowlisted public files
         run: |
           mkdir -p site
-          cp sprint09.html site/index.html
+          cp sprint10.html site/index.html
+          sed 's|<nav><a href="./">뉴스 모니터링</a>|<nav><a href="./">시장 개요</a><a href="news.html">뉴스 감성</a>|' sprint09.html > site/news.html
           cp index.html site/research.html
           touch site/.nojekyll
           if test -x .nlp/bin/python; then PY=.nlp/bin/python; else PY=python3; fi
           HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sentiment_news.py --out site
-          test "$(find site -type f | wc -l)" -eq 5
+          python3 market_data.py --out site
+          test "$(find site -type f | wc -l)" -eq 7
           grep -qF "connect-src 'none'" site/research.html
           ! grep -qF "window.__SIGNALBOARD_RESEARCH__=" site/research.html
       - uses: actions/configure-pages@v5
