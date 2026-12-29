@@ -62,7 +62,8 @@ def price_history(k,s,recent,today):
             for i in range(0,len(raw),90):
                 for r in market.parse_price(raw[i:i+90],today):p[r['date']]=r
             if not p:raise ValueError('no valid price rows')
-        except (OSError,ValueError,KeyError,TypeError,ET.ParseError) as e:error=type(e).__name__
+        except (OSError,ValueError,KeyError,TypeError,ET.ParseError) as e:
+            error=type(e).__name__
             if k in INDEX and k not in KR:
                 try:
                     series={'SPX':'SP500','IXIC':'NASDAQCOM'}[k];url=market.FRED+'?'+urllib.parse.urlencode({'id':series,'cosd':(today-dt.timedelta(days=400)).isoformat(),'coed':today.isoformat()})
