@@ -1,4 +1,4 @@
-name: SignalBoard Sprint29 RAGAS and citation verification
+name: SignalBoard Sprint30 local LLM and evidence research
 on:
   workflow_dispatch:
   schedule:
@@ -35,13 +35,13 @@ jobs:
         run: |
           python3 -m venv .nlp
           .nlp/bin/python -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu
-          .nlp/bin/python -m pip install --disable-pip-version-check transformers==4.57.3 faiss-cpu==1.11.0 sentencepiece protobuf
+          .nlp/bin/python -m pip install --disable-pip-version-check transformers==4.57.3 faiss-cpu==1.11.0 sentencepiece protobuf reportlab trafilatura requests
       - name: Prepare isolated Ragas evaluator (no API keys)
         continue-on-error: true
         timeout-minutes: 5
         run: |
           python3 -m venv .ragas
-          .ragas/bin/python -m pip install --disable-pip-version-check "ragas>=0.3,<0.4"
+          .ragas/bin/python -m pip install --disable-pip-version-check "ragas==0.3.9" "langchain-community>=0.3,<0.4" "langchain>=0.3,<1" "langchain-core>=0.3,<1" "langchain-openai>=0.3,<1"
       - name: Prepare public LightGBM experiment (free CPU)
         run: |
           python3 -m venv .risk
@@ -83,6 +83,8 @@ jobs:
           .risk/bin/python sprint28.py test
           python3 -m py_compile sprint29.py
           python3 sprint29.py test
+          python3 -m py_compile sprint30.py
+          python3 sprint30.py test
       - name: Restore forecast ledger backup
         uses: actions/cache/restore@v4
         continue-on-error: true
@@ -128,6 +130,12 @@ jobs:
           path: site/rag29.json
           key: rag29-history-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: rag29-history-
+      - name: Cache local Qwen model
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: .llm-model
+          key: rag30-qwen-v1
       - name: Build allowlisted public files
         run: |
           mkdir -p site
@@ -161,6 +169,12 @@ jobs:
           HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sprint27.py build --out site
           HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sprint28.py build --out site
           HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sprint29.py build --out site
+          HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sprint30.py build --out site
+          for f in rag30.json rag30.html research-daily.pdf research-weekly.pdf; do test -s "site/$f"; done
+          grep -qF 'href="rag30.html"' site/index.html
+          grep -qF 'href="rag30.html"' site/rag29.html
+          python3 -c 'import pathlib,re; p=pathlib.Path("site/rag30.html").read_text(); pathlib.Path("/tmp/rag30.js").write_text(re.findall(r"<script>(.*?)</script>",p,re.S)[-1]); assert all(pathlib.Path("site/"+f).read_bytes().startswith(b"%PDF-") for f in ("research-daily.pdf","research-weekly.pdf"))'
+          node --check /tmp/rag30.js
           test -s site/rag29.json && test -s site/rag29.html && test -s site/rag29-benchmark.json
           grep -qF 'href="rag29.html"' site/index.html
           grep -qF 'href="rag29.html"' site/rag28.html
@@ -185,7 +199,7 @@ jobs:
           grep -qF 'href="supervision.html"' site/mlops.html
           for f in registry.json registry.html; do test -s "site/$f"; done
           grep -qF 'href="registry.html"' site/mlops.html
-          test "$(find site -type f | wc -l)" -eq 52
+          test "$(find site -type f | wc -l)" -eq 56
           for f in mlops.json mlops.html; do test -s "site/$f"; done
           grep -qF 'href="mlops.html"' site/optimization.html
           for f in optimization.json optimization.html; do test -s "site/$f"; done
