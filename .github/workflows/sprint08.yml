@@ -1,4 +1,4 @@
-name: SignalBoard Sprint22 optimization and ensemble
+name: SignalBoard Sprint23 MLOps prospective tracking
 on:
   workflow_dispatch:
   schedule:
@@ -63,6 +63,15 @@ jobs:
           .risk/bin/python sprint21.py test
           python3 -m py_compile sprint22.py
           .risk/bin/python sprint22.py test
+          python3 -m py_compile sprint23.py
+          .risk/bin/python sprint23.py test
+      - name: Restore forecast ledger backup
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .mlops-state/ledger.json
+          key: mlops-ledger-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: mlops-ledger-v1-
       - name: Build allowlisted public files
         run: |
           mkdir -p site
@@ -88,7 +97,10 @@ jobs:
           .risk/bin/python sprint20.py run --out site
           .risk/bin/python sprint21.py run --out site
           .risk/bin/python sprint22.py run --out site
-          test "$(find site -type f | wc -l)" -eq 34
+          .risk/bin/python sprint23.py run --out site
+          test "$(find site -type f | wc -l)" -eq 36
+          for f in mlops.json mlops.html; do test -s "site/$f"; done
+          grep -qF 'href="mlops.html"' site/optimization.html
           for f in optimization.json optimization.html; do test -s "site/$f"; done
           grep -qF 'href="optimization.html"' site/walkforward.html
           for f in walkforward.json walkforward.html; do test -s "site/$f"; done
@@ -132,3 +144,15 @@ jobs:
       - uses: actions/deploy-pages@v4
         id: retry_deployment
         if: steps.deployment.outcome == 'failure'
+      - name: Stage published ledger backup
+        if: steps.deployment.outcome == 'success' || steps.retry_deployment.outcome == 'success'
+        run: |
+          mkdir -p .mlops-state
+          cp site/mlops.json .mlops-state/ledger.json
+      - name: Save published ledger backup
+        if: steps.deployment.outcome == 'success' || steps.retry_deployment.outcome == 'success'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .mlops-state/ledger.json
+          key: mlops-ledger-v1-${{ github.run_id }}-${{ github.run_attempt }}
