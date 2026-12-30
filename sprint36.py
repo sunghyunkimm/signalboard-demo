@@ -58,7 +58,8 @@ NEWS_NOTE='<p class="sb36-source-note">기사 목록은 수집 당시 관측한 
 def transform(s,page):
     if 'data-sb36="v1"' in s:return s
     dom=Regions(s);changes=[];head=[(a,b) for tag,a,b in dom.regions if tag=='header'];
-    if dom.body is None or dom.head_end is None:raise ValueError('incomplete HTML '+page)
+    # HTML5 permits omitted html/head/body tags; retain the generated fragment.
+    if dom.body is None and not head:raise ValueError('no body or header '+page)
     if head:
         a,b=min(head);changes.append((a,b,header(page)))
     else:changes.append((dom.body,dom.body,header(page)))
@@ -67,8 +68,11 @@ def transform(s,page):
         if tag=='section' and page=='index.html' and '참고 시세' in part and 'tradingview-widget-container' in part:
             changes.append((a,b,''))
         if tag=='aside' and 'Sprint' in part and len(re.findall(r'<a\b',part,re.I))==1 and any(re.search(r'href=["\']'+re.escape(p)+r'["\']',part) for p in PAGES):changes.append((a,b,''))
-    changes.append((dom.head_end,dom.head_end,CSS))
-    if dom.body_end is not None and page!='research.html':changes.append((dom.body_end,dom.body_end,JS))
+    style_at=dom.head_end if dom.head_end is not None else (min(head)[0] if head else dom.body)
+    changes.append((style_at,style_at,CSS))
+    if page!='research.html':
+        end=dom.body_end if dom.body_end is not None else len(s)
+        changes.append((end,end,JS))
     if page=='news.html':
         m=re.search(r'<main\b[^>]*>',s,re.I)
         if m:changes.append((m.end(),m.end(),NEWS_NOTE))
@@ -99,6 +103,8 @@ def test():
     ex='<html><head></head><body><header><nav>old</nav></header><main><section><h2>NVDA 참고 시세</h2><div class="tradingview-widget-container"><script src="https://s.tradingview.com/x"></script></div></section><section id="keep">keep</section></main><script>const x="<header>fake</header>"</script></body></html><aside><a href="rag30.html">Sprint 30</a></aside>'
     v=transform(ex,'index.html');validate(v,'index.html');assert 'id="keep"' in v and '<header>fake</header>' in v and 'Sprint 30</a>' not in v and transform(v,'index.html')==v
     x=transform('<html><head><meta content="connect-src \'none\'"></head><body><div id="root"></div></body></html>','research.html');validate(x,'research.html');assert 'id="root"' in x
+    fragment='<!doctype html><meta charset="utf-8"><title>SHAP</title><style>body{color:black}</style><header>old</header><main>keep</main>'
+    f=transform(fragment,'explain.html');validate(f,'explain.html');assert '<main>keep</main>' in f
     with tempfile.TemporaryDirectory() as tmp:
         p=Path(tmp)/'script.js';p.write_text(re.search(r'<script[^>]*>(.*)</script>',JS,re.S)[1]);subprocess.run(['node','--check',str(p)],check=True)
     print('Sprint36 nav, widget removal, root preservation, idempotence and JS syntax tests passed')
