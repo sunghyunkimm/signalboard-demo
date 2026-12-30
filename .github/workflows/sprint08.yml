@@ -1,4 +1,4 @@
-name: SignalBoard Sprint16 multi-asset risk platform
+name: SignalBoard Sprint17 historical news ablation
 on:
   workflow_dispatch:
   schedule:
@@ -51,6 +51,8 @@ jobs:
           .risk/bin/python sprint15.py test
           python3 -m py_compile sprint16.py
           .risk/bin/python sprint16.py test
+          python3 -m py_compile sprint17.py
+          .risk/bin/python sprint17.py test
       - name: Build allowlisted public files
         run: |
           mkdir -p site
@@ -70,7 +72,11 @@ jobs:
           HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sprint16.py collect --out site
           .risk/bin/python sprint15.py evaluate --out site
           .risk/bin/python sprint16.py run --out site
-          test "$(find site -type f | wc -l)" -eq 22
+          HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sprint17.py collect --out site
+          .risk/bin/python sprint17.py run --out site
+          test "$(find site -type f | wc -l)" -eq 24
+          for f in ablation.json ablation.html; do test -s "site/$f"; done
+          grep -qF 'href="ablation.html"' site/platform.html
           for f in platform.json platform.html; do test -s "site/$f"; done
           grep -qF 'href="platform.html"' site/index.html
           for f in marketwide.json marketwide.html; do test -s "site/$f"; done
