@@ -100,7 +100,7 @@ def collect(out,work):
     def due(s,d):
         e=s['days'].get(d,{})
         return (d in s['prices'] or not s['prices']) and (not e or (e.get('status')!='ok' and e.get('attempt_date')!=today.isoformat()))
-    todo=[d for d in dates if d<today.isoformat() and any(due(s,d) for s in states.values())][:3];pending={};stop=False
+    todo=[d for d in dates if d<today.isoformat() and any(due(s,d) for s in states.values())][:6];pending={};stop=False
     for day in todo:
         active=[k for k,s in states.items() if due(s,day)];grouped={k:{} for k in active};success=0;error=None
         for slot,korean in [('16',False),('18',False),('05',True),('06',True)]:
