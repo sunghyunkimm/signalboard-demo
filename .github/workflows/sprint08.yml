@@ -1,4 +1,4 @@
-name: SignalBoard Sprint34 scenario stress and Monte Carlo risk
+name: SignalBoard Sprint35 portfolio optimization and AI allocation
 on:
   workflow_dispatch:
   schedule:
@@ -93,6 +93,8 @@ jobs:
           .risk/bin/python sprint33.py test
           python3 -m py_compile sprint34.py
           .risk/bin/python sprint34.py test
+          python3 -m py_compile sprint35.py
+          .risk/bin/python sprint35.py test
       - name: Restore forecast ledger backup
         uses: actions/cache/restore@v4
         continue-on-error: true
@@ -221,6 +223,8 @@ jobs:
         run: .risk/bin/python sprint33.py build --out site
       - name: Build stress scenarios and Monte Carlo risk
         run: .risk/bin/python sprint34.py build --out site
+      - name: Build allocation and cost-aware backtest
+        run: .risk/bin/python sprint35.py build --out site
       - name: Validate public artifacts
         run: |
           test -s site/valuation33.json && test -s site/valuation33.html
@@ -229,6 +233,12 @@ jobs:
           grep -qF 'href="stress34.html"' site/portfolio.html
           python3 -c 'import pathlib,re; p=pathlib.Path("site/stress34.html").read_text(); pathlib.Path("/tmp/stress34.js").write_text(re.findall(r"<script>(.*?)</script>",p,re.S)[-1])'
           node --check /tmp/stress34.js
+          test -s site/allocation35.json && test -s site/allocation35.html
+          grep -qF 'href="allocation35.html"' site/index.html
+          grep -qF 'href="allocation35.html"' site/portfolio.html
+          grep -qF 'href="allocation35.html"' site/stress34.html
+          python3 -c 'import pathlib,re; p=pathlib.Path("site/allocation35.html").read_text(); pathlib.Path("/tmp/allocation35.js").write_text(re.findall(r"<script>(.*?)</script>",p,re.S)[-1])'
+          node --check /tmp/allocation35.js
           grep -qF 'href="valuation33.html"' site/index.html
           grep -qF 'href="valuation33.html"' site/fundamentals32.html
           test -s site/fundamentals32.json && test -s site/fundamentals32.html
@@ -262,7 +272,7 @@ jobs:
           grep -qF 'href="supervision.html"' site/mlops.html
           for f in registry.json registry.html; do test -s "site/$f"; done
           grep -qF 'href="registry.html"' site/mlops.html
-          test "$(find site -type f | wc -l)" -eq 65
+          test "$(find site -type f | wc -l)" -eq 67
           for f in mlops.json mlops.html; do test -s "site/$f"; done
           grep -qF 'href="mlops.html"' site/optimization.html
           for f in optimization.json optimization.html; do test -s "site/$f"; done
