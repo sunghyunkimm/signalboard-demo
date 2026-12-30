@@ -1,4 +1,4 @@
-name: SignalBoard Sprint24 MLflow model governance
+name: SignalBoard Sprint25 integrated risk supervision
 on:
   workflow_dispatch:
   schedule:
@@ -67,6 +67,8 @@ jobs:
           .risk/bin/python sprint23.py test
           python3 -m py_compile sprint24.py
           .risk/bin/python sprint24.py test
+          python3 -m py_compile sprint25.py
+          .risk/bin/python sprint25.py test
       - name: Restore forecast ledger backup
         uses: actions/cache/restore@v4
         continue-on-error: true
@@ -106,9 +108,13 @@ jobs:
           .risk/bin/python sprint21.py run --out site
           .risk/bin/python sprint22.py run --out site
           .risk/bin/python sprint24.py run --out site
+          .risk/bin/python sprint25.py run --out site
+          for f in supervision.json supervision.html; do test -s "site/$f"; done
+          grep -qF 'href="supervision.html"' site/index.html
+          grep -qF 'href="supervision.html"' site/mlops.html
           for f in registry.json registry.html; do test -s "site/$f"; done
           grep -qF 'href="registry.html"' site/mlops.html
-          test "$(find site -type f | wc -l)" -eq 38
+          test "$(find site -type f | wc -l)" -eq 40
           for f in mlops.json mlops.html; do test -s "site/$f"; done
           grep -qF 'href="mlops.html"' site/optimization.html
           for f in optimization.json optimization.html; do test -s "site/$f"; done
