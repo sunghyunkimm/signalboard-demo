@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import market_data as market
 
+
 PAGE='https://sunghyunkimm.github.io/signalboard-demo/'
 FED='https://www.federalreserve.gov/Releases/H10/Hist/'
 TREASURY='https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml'
@@ -21,12 +22,14 @@ ASSETS={
 TODAY=dt.datetime.now(dt.timezone.utc).date()
 START=TODAY-dt.timedelta(days=400)
 
+
 def fetch(url, binary=False):
     req=urllib.request.Request(url,headers={'User-Agent':'SignalBoard academic market monitor/1.0','Accept':'*/*'})
     with urllib.request.urlopen(req,timeout=18) as r:
         data=r.read(18_000_001)
     if len(data)>18_000_000:raise ValueError('response too large')
     return data if binary else data.decode('utf-8',errors='replace')
+
 
 def clean(rows,kind='price',monthly=False):
     out={}
@@ -40,6 +43,7 @@ def clean(rows,kind='price',monthly=False):
         except (TypeError,ValueError,OverflowError):continue
     return pd.Series(out,dtype=float).sort_index()
 
+
 def fed(key):
     url={'USDKRW':FED+'dat00_ko.htm','EURUSD':FED+'dat00_eu.htm','USDJPY':FED+'dat00_ja.htm','USD_BROAD':'https://www.federalreserve.gov/releases/h10/summary/jrxwtfb_nb.htm'}[key]
     parser=market.ReleaseTable();parser.feed(fetch(url));rows=[]
@@ -48,6 +52,7 @@ def fed(key):
         try:rows.append((dt.datetime.strptime(row[0],'%d-%b-%y'),row[1]))
         except ValueError:pass
     return rows,'Federal Reserve H.10 (광의 달러지수는 DXY 아님)',url,'daily'
+
 
 def treasury(key):
     col={'US2Y':'BC_2YEAR','US10Y':'BC_10YEAR'}[key];rows=[]
@@ -62,20 +67,24 @@ def treasury(key):
         except Exception as e:print('Treasury',y,type(e).__name__,flush=True)
     return rows,'US Treasury daily par yield curve (CMT)',TREASURY,'daily'
 
+
 def fred(code):
     url='https://fred.stlouisfed.org/graph/fredgraph.csv?'+urllib.parse.urlencode({'id':code,'cosd':START.isoformat()})
     rows=[(r.get('observation_date') or r.get('DATE'),r.get(code)) for r in csv.DictReader(io.StringIO(fetch(url)))]
     return rows,'FRED '+code,'https://fred.stlouisfed.org/series/'+code,'daily'
+
 
 def cboe():
     url='https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv'
     rows=[(r.get('DATE'),r.get('CLOSE')) for r in csv.DictReader(io.StringIO(fetch(url)))]
     return rows,'Cboe VIX official closing index','https://www.cboe.com/tradable_products/vix/vix_historical_data/','daily'
 
+
 def kraken(key):
     pair={'BTC':'XBTUSD','ETH':'ETHUSD'}[key];url='https://api.kraken.com/0/public/OHLC?pair='+pair+'&interval=1440'
     obj=json.loads(fetch(url));result=obj.get('result',{});data=next(v for k,v in result.items() if k!='last')
     return [(dt.datetime.fromtimestamp(int(r[0]),dt.timezone.utc),r[4]) for r in data[:-1]],'Kraken USD spot (UTC completed daily candles)','https://docs.kraken.com/api/docs/rest-api/get-ohlc-data/','daily'
+
 
 def yahoo(symbol,label):
     url='https://query1.finance.yahoo.com/v8/finance/chart/'+urllib.parse.quote(symbol,safe='')+'?range=1y&interval=1d'
@@ -83,10 +92,12 @@ def yahoo(symbol,label):
     rows=zip([dt.datetime.fromtimestamp(x,dt.timezone.utc) for x in obj['timestamp']],obj['indicators']['quote'][0]['close'])
     return list(rows),label,'https://finance.yahoo.com/quote/'+urllib.parse.quote(symbol,safe='')+'/','daily'
 
+
 def stooq(symbol):
     url='https://stooq.com/q/d/l/?s='+symbol+'&i=d&d1='+START.strftime('%Y%m%d')+'&d2='+TODAY.strftime('%Y%m%d')
     rows=[(r.get('Date'),r.get('Close')) for r in csv.DictReader(io.StringIO(fetch(url)))]
     return rows,'Stooq '+symbol.upper()+' (spot USD/oz)','https://stooq.com/q/?s='+symbol,'daily'
+
 
 def worldbank():
     # Discover the official monthly workbook from the public commodity page; no hard-coded edition.
@@ -105,6 +116,7 @@ def worldbank():
         result[key]=(rows,'World Bank Pink Sheet monthly average (현물 월평균)',WB,'monthly')
     return result
 
+
 def sources(key):
     if key in ('USDKRW','EURUSD','USDJPY','USD_BROAD'):
         return [lambda:fed(key),lambda:fred({'USDKRW':'DEXKOUS','EURUSD':'DEXUSEU','USDJPY':'DEXJPUS','USD_BROAD':'DTWEXBGS'}[key])]
@@ -113,6 +125,7 @@ def sources(key):
     if key in ('BTC','ETH'):return [lambda:kraken(key),lambda:yahoo(key+'-USD','Yahoo Finance '+key+' USD spot reference')]
     if key=='WTI':return [lambda:fred('DCOILWTICO'),lambda:yahoo('CL=F','Yahoo Finance WTI continuous futures (not spot)')]
     return [lambda:stooq('xauusd' if key=='GOLD' else 'xagusd'),lambda:yahoo('GC=F' if key=='GOLD' else 'SI=F','Yahoo Finance continuous futures (not spot)')]
+
 
 def metrics(key,s,source,url,freq):
     name,group,unit,kind=ASSETS[key];n=len(s);monthly=freq=='monthly';absolute=kind in ('yield','vix');factor=100 if kind=='yield' else 1
@@ -128,6 +141,9 @@ def metrics(key,s,source,url,freq):
     latest=s.index[-1];age=(TODAY-dt.date.fromisoformat(latest)).days;stale=age>(65 if monthly else 10)
     return dict(id=key,name=name,group=group,unit=unit,kind=kind,source=source,url=url,frequency=freq,date=latest,age_days=age,status='stale' if stale else 'available',count=n,latest=round(float(s.iloc[-1]),4),short=change(step[0]),long=change(step[1]),windows=list(step),delta_unit='bp' if kind=='yield' else 'pt' if kind=='vix' else '%',risk=round(risk,3) if math.isfinite(risk) else None,risk_unit=riskunit,z=round(z,3) if z is not None else None,chart=chart,chart_unit='bp' if kind=='yield' else 'pt' if kind=='vix' else '기준=100')
 
+
+HISTORY={}
+
 def collect_one(key):
     kind=ASSETS[key][3]
     for get in sources(key):
@@ -135,9 +151,10 @@ def collect_one(key):
             rows,source,url,freq=get();s=clean(rows,kind)
             if len(s)<25:raise ValueError('not enough observations')
             if (TODAY-dt.date.fromisoformat(s.index[-1])).days>15:raise ValueError('stale source')
-            result=metrics(key,s,source,url,freq);print('global',key,len(s),result['date'],source,flush=True);return result
+            result=metrics(key,s,source,url,freq);HISTORY[key]=(s.copy(),source,url,freq);print('global',key,len(s),result['date'],source,flush=True);return result
         except Exception as e:print('global source unavailable',key,type(e).__name__,str(e)[:90],flush=True)
     return None
+
 
 HTML='''<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SignalBoard — 글로벌 자산</title><style>
 :root{color-scheme:light;--ink:#19283c;--muted:#66778a;--line:#dbe3eb;--blue:#245e9b}*{box-sizing:border-box}body{margin:0;background:#f4f6f9;color:var(--ink);font:14px/1.55 system-ui,sans-serif}header{background:white;border-bottom:1px solid var(--line);padding:18px 4vw}header strong{font-size:20px;letter-spacing:-.5px}nav{display:flex;gap:18px;flex-wrap:wrap;margin-top:12px}a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}main{max-width:1320px;margin:auto;padding:24px 4vw 50px}h1{font-size:29px;margin:0 0 5px}h2{font-size:18px;margin:0 0 10px}.muted{color:var(--muted);font-size:13px}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:24px 0}.card,.panel{background:white;border:1px solid var(--line);border-radius:8px;padding:18px}.big{font-size:28px;font-weight:700;font-variant-numeric:tabular-nums}.panel{margin-top:16px}.tools{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:14px 0}select{background:white;border:1px solid #afbfce;border-radius:5px;padding:8px;font:inherit;color:var(--ink)}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;min-width:1000px;font-variant-numeric:tabular-nums}td,th{text-align:left;padding:11px 9px;border-bottom:1px solid #e8edf2;white-space:nowrap}th{background:#f6f8fa;color:#46576a;font-size:12px}tbody tr:hover{background:#f5f8fc}button{border:0;background:none;color:var(--blue);font:inherit;font-weight:650;cursor:pointer;text-align:left;padding:0}.pos{color:#08754d}.neg{color:#b63c42}.warn{color:#9b5c00}svg{width:100%;height:260px;display:block}footer{margin-top:24px;color:var(--muted)}@media(max-width:600px){main{padding:20px 12px}.panel{padding:12px}h1{font-size:24px}nav{gap:10px}}
@@ -152,8 +169,9 @@ asset.innerHTML=d.assets.map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name)+'</
 function plot(){const x=d.assets.find(y=>y.id===asset.value),s=document.getElementById('trend'),p=x.chart||[];document.getElementById('chartnote').textContent=(x.source||'데이터 없음')+' · '+(x.date||'—')+' · '+(x.chart_unit||'');if(p.length<2){s.innerHTML='<text x="400" y="130" text-anchor="middle" fill="#66778a">관측치 부족</text>';return}const vals=p.map(v=>v.value),min=Math.min(...vals),max=Math.max(...vals),span=max-min||1,X=i=>70+690*i/(p.length-1),Y=v=>210-175*(v-min)/span;let grid='';for(let i=0;i<5;i++){let v=min+span*i/4,y=Y(v);grid+='<line x1="70" y1="'+y+'" x2="760" y2="'+y+'" stroke="#e0e7ef"/><text x="60" y="'+(y+4)+'" text-anchor="end" fill="#66778a" font-size="12">'+fmt(v)+'</text>'}s.innerHTML=grid+'<polyline points="'+p.map((v,i)=>X(i)+','+Y(v.value)).join(' ')+'" fill="none" stroke="#245e9b" stroke-width="3" stroke-linejoin="round"/>'+p.map((v,i)=>'<circle cx="'+X(i)+'" cy="'+Y(v.value)+'" r="3" fill="#245e9b"><title>'+esc(v.date)+' : '+fmt(v.value)+'</title></circle>').join('')+'<text x="70" y="240" font-size="12" fill="#66778a">'+esc(p[0].date)+'</text><text x="760" y="240" text-anchor="end" font-size="12" fill="#66778a">'+esc(p[p.length-1].date)+'</text>'}
 group.onchange=render;asset.onchange=plot;render();plot();</script></body></html>'''
 
+
 def run(out):
-    out=Path(out);out.mkdir(exist_ok=True,parents=True)
+    out=Path(out);out.mkdir(exist_ok=True,parents=True);HISTORY.clear()
     with ThreadPoolExecutor(max_workers=4) as pool:results=dict(zip(ASSETS,pool.map(collect_one,ASSETS)))
     missing=[k for k in ('GOLD','SILVER','WTI') if results[k] is None]
     if missing:
@@ -184,6 +202,7 @@ def run(out):
             p.write_text(text,encoding='utf-8')
     print('Sprint19 coverage',sum(v['status']=='available' for v in results.values()),'/',len(results),'available; cached',sum(v['status']=='cached' for v in results.values()),flush=True)
 
+
 def test():
     s=pd.Series({(TODAY-dt.timedelta(days=40-i)).isoformat():float(100+i) for i in range(40)})
     m=metrics('BTC',s,'test','https://example.com','daily');assert m['short']>0 and m['delta_unit']=='%' and m['chart'][0]['value']==100
@@ -191,6 +210,7 @@ def test():
     assert clean([(TODAY,10),(TODAY-dt.timedelta(days=1),20),('bad','x')]).tolist()==[20.]
     assert len(ASSETS)==12 and 'macroglobal.html' in HTML
     print('Sprint19 units, completed dates and charts: passed')
+
 
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('mode',choices=['run','test']);p.add_argument('--out',default='site');a=p.parse_args();test() if a.mode=='test' else run(a.out)
