@@ -1,4 +1,4 @@
-name: SignalBoard Sprint28 RAG reliability evaluation
+name: SignalBoard Sprint29 RAGAS and citation verification
 on:
   workflow_dispatch:
   schedule:
@@ -35,7 +35,13 @@ jobs:
         run: |
           python3 -m venv .nlp
           .nlp/bin/python -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu
-          .nlp/bin/python -m pip install --disable-pip-version-check transformers==4.57.3 faiss-cpu==1.11.0
+          .nlp/bin/python -m pip install --disable-pip-version-check transformers==4.57.3 faiss-cpu==1.11.0 sentencepiece protobuf
+      - name: Prepare isolated Ragas evaluator (no API keys)
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          python3 -m venv .ragas
+          .ragas/bin/python -m pip install --disable-pip-version-check "ragas>=0.3,<0.4"
       - name: Prepare public LightGBM experiment (free CPU)
         run: |
           python3 -m venv .risk
@@ -75,6 +81,8 @@ jobs:
           python3 sprint27.py test
           python3 -m py_compile sprint28.py
           .risk/bin/python sprint28.py test
+          python3 -m py_compile sprint29.py
+          python3 sprint29.py test
       - name: Restore forecast ledger backup
         uses: actions/cache/restore@v4
         continue-on-error: true
@@ -107,6 +115,19 @@ jobs:
           path: site/rag28.json
           key: rag28-history-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: rag28-history-
+      - name: Restore multilingual NLI cache
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: .nli-model
+          key: rag29-mdeberta-v1
+      - name: Restore answer verification history
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: site/rag29.json
+          key: rag29-history-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: rag29-history-
       - name: Build allowlisted public files
         run: |
           mkdir -p site
@@ -139,6 +160,12 @@ jobs:
           python3 sprint26.py run --out site
           HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sprint27.py build --out site
           HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sprint28.py build --out site
+          HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sprint29.py build --out site
+          test -s site/rag29.json && test -s site/rag29.html && test -s site/rag29-benchmark.json
+          grep -qF 'href="rag29.html"' site/index.html
+          grep -qF 'href="rag29.html"' site/rag28.html
+          python3 -c 'import pathlib,re; p=pathlib.Path("site/rag29.html").read_text(); pathlib.Path("/tmp/rag29.js").write_text(re.findall(r"<script>(.*?)</script>",p,re.S)[-1])'
+          node --check /tmp/rag29.js
           test -s site/rag28.json && test -s site/rag28.html && test -s site/rag28-benchmark.json
           grep -qF 'href="rag28.html"' site/index.html
           grep -qF 'href="rag28.html"' site/research-agent.html
@@ -158,7 +185,7 @@ jobs:
           grep -qF 'href="supervision.html"' site/mlops.html
           for f in registry.json registry.html; do test -s "site/$f"; done
           grep -qF 'href="registry.html"' site/mlops.html
-          test "$(find site -type f | wc -l)" -eq 49
+          test "$(find site -type f | wc -l)" -eq 52
           for f in mlops.json mlops.html; do test -s "site/$f"; done
           grep -qF 'href="mlops.html"' site/optimization.html
           for f in optimization.json optimization.html; do test -s "site/$f"; done
@@ -231,3 +258,11 @@ jobs:
         with:
           path: site/rag28.json
           key: rag28-history-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save answer verification history
+        if: steps.deployment.outcome == 'success' || steps.retry_deployment.outcome == 'success'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: site/rag29.json
+          key: rag29-history-${{ github.run_id }}-${{ github.run_attempt }}
