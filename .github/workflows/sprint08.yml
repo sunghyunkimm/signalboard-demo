@@ -2,7 +2,7 @@ name: SignalBoard Sprint36 unified navigation and data reliability
 on:
   workflow_dispatch:
   schedule:
-    - cron: '7,37 * * * *'
+    - cron: '17 7,22 * * 1-5'
 permissions:
   contents: read
   pages: write
@@ -30,6 +30,7 @@ jobs:
           python3 sentiment_news.py --self-test
           python3 market_data.py --self-test
           python3 sprint36.py test
+          python3 sprint36_followup.py test
       - name: Prepare CPU inference (free standard runner)
         continue-on-error: true
         timeout-minutes: 8
@@ -304,7 +305,9 @@ jobs:
           grep -qF "connect-src 'none'" site/research.html
           ! grep -qF "window.__SIGNALBOARD_RESEARCH__=" site/research.html
       - name: Apply unified UI and validate all public pages
-        run: python3 sprint36.py build --out site
+        run: |
+          python3 sprint36.py build --out site
+          python3 sprint36_followup.py apply --out site
       - name: Save stress market history cache
         if: always()
         uses: actions/cache/save@v4
