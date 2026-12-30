@@ -19,7 +19,7 @@ QUERY={**NAMES,'AAPL':'Apple stock','AMD':'AMD stock','MSFT':'Microsoft','NVDA':
 NEWS=['rss_sentiment_3d','rss_observed_days','rss_observed_count']
 UTC=dt.timezone.utc
 D=dt.timedelta
-BUDGET=36
+BUDGET=4
 
 def iso(d):return d.isoformat()
 def date(d):return dt.date.fromisoformat(d)
@@ -67,7 +67,12 @@ def fetch_window(k,a,b):
         if len(blob)>2_000_000:raise ValueError('oversize RSS')
         groups,n=parse_rss(blob,k,a,b);return {'status':'ok' if groups else 'empty','groups':groups,'returned':n,'error':None}
     except (OSError,ValueError,TypeError,ET.ParseError) as e:
-        return {'status':'retry','groups':{},'returned':0,'error':'HTTP '+str(e.code) if isinstance(e,HTTPError) else type(e).__name__}
+        retry_after=None
+        if isinstance(e,HTTPError) and e.code in (403,429):
+            value=e.headers.get('Retry-After','') if e.headers else ''
+            try:retry_after=(dt.datetime.now(UTC)+D(seconds=int(value))).isoformat() if value.isdigit() else parsedate_to_datetime(value).astimezone(UTC).isoformat()
+            except (TypeError,ValueError,OverflowError):pass
+        return {'status':'retry','groups':{},'returned':0,'error':'HTTP '+str(e.code) if isinstance(e,HTTPError) else type(e).__name__,'retry_after':retry_after}
 
 def plan(cache,today,budget=BUDGET):
     candidates={}
@@ -78,9 +83,9 @@ def plan(cache,today,budget=BUDGET):
         candidates[k].sort(key=lambda x:(x[1] in records,-date(x[1]).toordinal()))
     todo=[]
     # Prioritize proving the method on one US and one KR asset, then rotate the whole universe.
-    for k in ('NVDA','005930'):
+    for k in ('005930','NVDA'):
         n=sum(e.get('status')=='ok' for e in cache.get(k,{}).values())
-        take=min(10,max(0,26-n),len(candidates[k]),budget-len(todo));todo+=candidates[k][:take];candidates[k]=candidates[k][take:]
+        if n<26 and candidates[k] and len(todo)<budget:todo.append(candidates[k].pop(0))
     while len(todo)<budget and any(candidates.values()):
         k=min((k for k in candidates if candidates[k]),key=lambda k:(len(cache.get(k,{}))+sum(x[0]==k for x in todo),list(NAMES).index(k)))
         todo.append(candidates[k].pop(0))
@@ -88,12 +93,19 @@ def plan(cache,today,budget=BUDGET):
 
 def collect(out,work):
     import sentiment_news as sn
-    old=prior();cache=old.get('windows',{});today=dt.datetime.now(UTC).date();todo=plan(cache,today);pending=[];limited=False
-    # Three requests in flight at most; stop further requests on 429 or explicit denial.
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        for i in range(0,len(todo),3):
-            batch=todo[i:i+3];rs=list(pool.map(lambda x:fetch_window(*x),batch));pending+=list(zip(batch,rs))
-            if any(r['error'] in ('HTTP 429','HTTP 403') for r in rs):limited=True;break
+    old=prior();cache=old.get('windows',{});now=dt.datetime.now(UTC);today=now.date();pending=[];limited=False
+    next_at=old.get('next_rss_at')
+    if not next_at and old.get('rate_limited') and old.get('collected_at'):next_at=(dt.datetime.fromisoformat(old['collected_at'])+D(days=1)).isoformat()
+    cooling=bool(next_at and now<dt.datetime.fromisoformat(next_at));todo=[] if cooling else plan(cache,today)
+    if cooling:limited=bool(old.get('rate_limited'));print('Sprint17 RSS cooldown until',next_at,flush=True)
+    else:
+        next_at=(now+D(hours=6)).isoformat()
+        for task in todo:
+            r=fetch_window(*task);pending.append((task,r))
+            if r['error'] in ('HTTP 429','HTTP 403'):
+                limited=True;until=now+D(days=1)
+                if r.get('retry_after'):until=max(until,dt.datetime.fromisoformat(r['retry_after']))
+                next_at=until.isoformat();break
     unique={}
     for _,r in pending:
         for group in r['groups'].values():
@@ -119,7 +131,7 @@ def collect(out,work):
         cache.setdefault(k,{})[a]=entry
     keep={a for a,_ in windows(today)}
     cache={k:{a:e for a,e in v.items() if a in keep} for k,v in cache.items()}
-    archive.dump(work,{'schema':SCHEMA,'windows':cache,'attempted':len(pending),'rate_limited':limited,'model_failures':fail,'collected_at':dt.datetime.now(UTC).isoformat()})
+    archive.dump(work,{'schema':SCHEMA,'windows':cache,'attempted':len(pending),'rate_limited':limited,'next_rss_at':next_at,'model_failures':fail,'collected_at':dt.datetime.now(UTC).isoformat()})
     print('Sprint17 RSS collection',json.dumps({'attempted':len(pending),'status':{s:sum(r['status']==s for _,r in pending) for s in ('ok','empty','retry')},'unique_titles':len(unique),'scored':len(pred),'errors':{str(r['error']):sum(x['error']==r['error'] for _,x in pending) for _,r in pending if r['error']},'model_failures':fail,'rate_limited':limited}),flush=True)
 
 def observations(records):
@@ -192,7 +204,7 @@ def render(out,d):
             for name,m in e['models'].items():
                 met=m['test'];s+='<p>'+esc(name)+' · F1 '+fmt(met['f1'])+' · AUC '+fmt(met['auc'])+' · Accuracy '+fmt(met['accuracy'])+' · Brier '+fmt(met['brier'])+' · Model '+esc(m['model_id'])+'</p>'
         s+='</section>'
-    s+='<section class="panel"><h2>데이터 한계 및 재현성</h2><p>Google News RSS는 날짜 검색 결과의 제한 표본이며 완전한 과거 아카이브나 공식 API가 아닙니다. 제목은 NLP 추론에만 사용하고 해시·감성값만 보관합니다. 검색 순위/갱신으로 인한 사후 선택 편향, 기사 날짜 오류, 수정 거시자료의 빈티지 한계가 남습니다. 실제 운영 발행 원장과 분리합니다. 뉴스 미수집은 0점이 아닙니다. 검색 제한 '+esc(d['rate_limited'])+' · 모델 오류 '+esc(d['model_failures'])+' · <a href="ablation.json">검증 데이터</a> · <a href="platform.html">통합 리스크</a></p></section></main></body></html>'
+    s+='<section class="panel"><h2>데이터 한계 및 재현성</h2><p>Google News RSS는 날짜 검색 결과의 제한 표본이며 완전한 과거 아카이브나 공식 API가 아닙니다. 제목은 NLP 추론에만 사용하고 해시·감성값만 보관합니다. 검색 순위/갱신으로 인한 사후 선택 편향, 기사 날짜 오류, 수정 거시자료의 빈티지 한계가 남습니다. 실제 운영 발행 원장과 분리합니다. 뉴스 미수집은 0점이 아닙니다. 검색 제한 '+esc(d['rate_limited'])+' · 다음 RSS 허용 시간 (UTC) '+esc(d.get('next_rss_at','—'))+' · 모델 오류 '+esc(d['model_failures'])+' · <a href="ablation.json">검증 데이터</a> · <a href="platform.html">통합 리스크</a></p></section></main></body></html>'
     (out/'ablation.html').write_text(s,encoding='utf-8')
     for p in out.glob('*.html'):
         if p.name in ('research.html','ablation.html'):continue
