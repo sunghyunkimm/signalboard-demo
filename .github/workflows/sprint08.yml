@@ -1,4 +1,4 @@
-name: SignalBoard Sprint32 DART and fundamental risk ablation
+name: SignalBoard Sprint33 valuation and integrated financial risk
 on:
   workflow_dispatch:
   schedule:
@@ -89,6 +89,8 @@ jobs:
           python3 sprint31.py test
           python3 -m py_compile sprint32.py
           .risk/bin/python sprint32.py test
+          python3 -m py_compile sprint33.py
+          .risk/bin/python sprint33.py test
       - name: Restore forecast ledger backup
         uses: actions/cache/restore@v4
         continue-on-error: true
@@ -154,6 +156,13 @@ jobs:
           path: .fundamental32.json
           key: fundamental32-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fundamental32-
+      - name: Restore valuation cash-flow cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .valuation33.json
+          key: valuation33-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: valuation33-
       - name: Build allowlisted public files
         run: |
           mkdir -p site
@@ -198,8 +207,15 @@ jobs:
         env:
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
         run: .risk/bin/python sprint32.py build --out site
+      - name: Build scenario DCF and integrated financial risk
+        env:
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+        run: .risk/bin/python sprint33.py build --out site
       - name: Validate public artifacts
         run: |
+          test -s site/valuation33.json && test -s site/valuation33.html
+          grep -qF 'href="valuation33.html"' site/index.html
+          grep -qF 'href="valuation33.html"' site/fundamentals32.html
           test -s site/fundamentals32.json && test -s site/fundamentals32.html
           grep -qF 'href="fundamentals32.html"' site/index.html
           grep -qF 'href="fundamentals32.html"' site/research31.html
@@ -231,7 +247,7 @@ jobs:
           grep -qF 'href="supervision.html"' site/mlops.html
           for f in registry.json registry.html; do test -s "site/$f"; done
           grep -qF 'href="registry.html"' site/mlops.html
-          test "$(find site -type f | wc -l)" -eq 61
+          test "$(find site -type f | wc -l)" -eq 63
           for f in mlops.json mlops.html; do test -s "site/$f"; done
           grep -qF 'href="mlops.html"' site/optimization.html
           for f in optimization.json optimization.html; do test -s "site/$f"; done
@@ -261,6 +277,13 @@ jobs:
           grep -qF 'href="risk.html"' site/index.html
           grep -qF "connect-src 'none'" site/research.html
           ! grep -qF "window.__SIGNALBOARD_RESEARCH__=" site/research.html
+      - name: Save scenario valuation cache
+        if: always()
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .valuation33.json
+          key: valuation33-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Save annual fundamentals cache
         if: always()
         uses: actions/cache/save@v4
