@@ -1,4 +1,4 @@
-name: SignalBoard Sprint30 local LLM and evidence research
+name: SignalBoard Sprint31 compound research and SEC fundamentals
 on:
   workflow_dispatch:
   schedule:
@@ -85,6 +85,8 @@ jobs:
           python3 sprint29.py test
           python3 -m py_compile sprint30.py
           python3 sprint30.py test
+          python3 -m py_compile sprint31.py
+          python3 sprint31.py test
       - name: Restore forecast ledger backup
         uses: actions/cache/restore@v4
         continue-on-error: true
@@ -136,6 +138,13 @@ jobs:
         with:
           path: .llm-model
           key: rag30-qwen-v1
+      - name: Restore SEC fundamentals cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .fundamentals31.json
+          key: sec31-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: sec31-
       - name: Build allowlisted public files
         run: |
           mkdir -p site
@@ -175,6 +184,11 @@ jobs:
           grep -qF 'href="rag30.html"' site/rag29.html
           python3 -c 'import pathlib,re; p=pathlib.Path("site/rag30.html").read_text(); pathlib.Path("/tmp/rag30.js").write_text(re.findall(r"<script>(.*?)</script>",p,re.S)[-1]); assert all(pathlib.Path("site/"+f).read_bytes().startswith(b"%PDF-") for f in ("research-daily.pdf","research-weekly.pdf"))'
           node --check /tmp/rag30.js
+          python3 sprint31.py build --out site
+          for f in research31.json research31.html research31.js; do test -s "site/$f"; done
+          grep -qF 'href="research31.html"' site/index.html
+          grep -qF 'href="research31.html"' site/rag30.html
+          node --check site/research31.js
           test -s site/rag29.json && test -s site/rag29.html && test -s site/rag29-benchmark.json
           grep -qF 'href="rag29.html"' site/index.html
           grep -qF 'href="rag29.html"' site/rag28.html
@@ -199,7 +213,7 @@ jobs:
           grep -qF 'href="supervision.html"' site/mlops.html
           for f in registry.json registry.html; do test -s "site/$f"; done
           grep -qF 'href="registry.html"' site/mlops.html
-          test "$(find site -type f | wc -l)" -eq 56
+          test "$(find site -type f | wc -l)" -eq 59
           for f in mlops.json mlops.html; do test -s "site/$f"; done
           grep -qF 'href="mlops.html"' site/optimization.html
           for f in optimization.json optimization.html; do test -s "site/$f"; done
@@ -229,6 +243,13 @@ jobs:
           grep -qF 'href="risk.html"' site/index.html
           grep -qF "connect-src 'none'" site/research.html
           ! grep -qF "window.__SIGNALBOARD_RESEARCH__=" site/research.html
+      - name: Save SEC fundamentals cache
+        if: always()
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .fundamentals31.json
+          key: sec31-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
