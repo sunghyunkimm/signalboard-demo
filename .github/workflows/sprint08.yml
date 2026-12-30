@@ -1,4 +1,4 @@
-name: SignalBoard Sprint33 valuation and integrated financial risk
+name: SignalBoard Sprint34 scenario stress and Monte Carlo risk
 on:
   workflow_dispatch:
   schedule:
@@ -91,6 +91,8 @@ jobs:
           .risk/bin/python sprint32.py test
           python3 -m py_compile sprint33.py
           .risk/bin/python sprint33.py test
+          python3 -m py_compile sprint34.py
+          .risk/bin/python sprint34.py test
       - name: Restore forecast ledger backup
         uses: actions/cache/restore@v4
         continue-on-error: true
@@ -163,6 +165,12 @@ jobs:
           path: .valuation33.json
           key: valuation33-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: valuation33-
+      - name: Restore stress market history cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .stress34-cache.json
+          key: stress34-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: stress34-
       - name: Build allowlisted public files
         run: |
           mkdir -p site
@@ -211,9 +219,16 @@ jobs:
         env:
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
         run: .risk/bin/python sprint33.py build --out site
+      - name: Build stress scenarios and Monte Carlo risk
+        run: .risk/bin/python sprint34.py build --out site
       - name: Validate public artifacts
         run: |
           test -s site/valuation33.json && test -s site/valuation33.html
+          test -s site/stress34.json && test -s site/stress34.html
+          grep -qF 'href="stress34.html"' site/index.html
+          grep -qF 'href="stress34.html"' site/portfolio.html
+          python3 -c 'import pathlib,re; p=pathlib.Path("site/stress34.html").read_text(); pathlib.Path("/tmp/stress34.js").write_text(re.findall(r"<script>(.*?)</script>",p,re.S)[-1])'
+          node --check /tmp/stress34.js
           grep -qF 'href="valuation33.html"' site/index.html
           grep -qF 'href="valuation33.html"' site/fundamentals32.html
           test -s site/fundamentals32.json && test -s site/fundamentals32.html
@@ -247,7 +262,7 @@ jobs:
           grep -qF 'href="supervision.html"' site/mlops.html
           for f in registry.json registry.html; do test -s "site/$f"; done
           grep -qF 'href="registry.html"' site/mlops.html
-          test "$(find site -type f | wc -l)" -eq 63
+          test "$(find site -type f | wc -l)" -eq 65
           for f in mlops.json mlops.html; do test -s "site/$f"; done
           grep -qF 'href="mlops.html"' site/optimization.html
           for f in optimization.json optimization.html; do test -s "site/$f"; done
@@ -277,6 +292,12 @@ jobs:
           grep -qF 'href="risk.html"' site/index.html
           grep -qF "connect-src 'none'" site/research.html
           ! grep -qF "window.__SIGNALBOARD_RESEARCH__=" site/research.html
+      - name: Save stress market history cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .stress34-cache.json
+          key: stress34-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Save scenario valuation cache
         if: always()
         uses: actions/cache/save@v4
