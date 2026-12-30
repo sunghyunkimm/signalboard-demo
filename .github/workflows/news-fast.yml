@@ -1,0 +1,68 @@
+name: SignalBoard lightweight news observations
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '3-58/5 * * * *'
+permissions:
+  contents: write
+concurrency:
+  group: signalboard-news-live
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate isolated module
+        run: |
+          python3 sprint36_followup.py test
+          python3 sentiment_news.py --self-test
+      - name: Restore lightweight CPU runtime
+        uses: actions/cache@v4
+        with:
+          path: |
+            .fast-nlp
+            ~/.cache/huggingface/hub
+          key: news-fast-runtime-v1-ubuntu-python312-torch291
+      - name: Prepare CPU inference only
+        run: |
+          if ! .fast-nlp/bin/python -c 'import torch, transformers' 2>/dev/null; then
+            python3 -m venv .fast-nlp
+            .fast-nlp/bin/python -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch==2.9.1+cpu
+            .fast-nlp/bin/python -m pip install --disable-pip-version-check transformers==4.57.3
+          fi
+      - name: Restore published news state without touching Pages
+        run: |
+          set -euo pipefail
+          target="$RUNNER_TEMP/newsdata"
+          if git ls-remote --exit-code --heads origin refs/heads/news-live; then
+            git fetch origin refs/heads/news-live:refs/remotes/origin/news-live
+            git worktree add --detach "$target" refs/remotes/origin/news-live
+          else
+            rc=$?
+            test "$rc" -eq 2
+            git worktree add --detach "$target" HEAD
+            git -C "$target" switch --orphan news-live
+          fi
+      - name: Collect only incremental bounded news and classify new titles
+        env:
+          HF_HUB_DISABLE_XET: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '60'
+        run: |
+          .fast-nlp/bin/python sprint36_followup.py fast --out "$RUNNER_TEMP/newsdata"
+      - name: Publish only validated public metadata to isolated branch
+        run: |
+          set -euo pipefail
+          target="$RUNNER_TEMP/newsdata"
+          python3 -m json.tool "$target/news-live.json" >/dev/null
+          git -C "$target" config user.name 'github-actions[bot]'
+          git -C "$target" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -C "$target" add -- live.json sentiment.json news-live.json
+          if ! git -C "$target" diff --cached --quiet; then
+            git -C "$target" commit -m 'Refresh bounded news observation metadata'
+            git -C "$target" push origin HEAD:refs/heads/news-live
+          fi
