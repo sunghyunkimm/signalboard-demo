@@ -1,4 +1,4 @@
-name: SignalBoard Sprint25 integrated risk supervision
+name: SignalBoard Sprint26 grounded financial research
 on:
   workflow_dispatch:
   schedule:
@@ -69,6 +69,8 @@ jobs:
           .risk/bin/python sprint24.py test
           python3 -m py_compile sprint25.py
           .risk/bin/python sprint25.py test
+          python3 -m py_compile sprint26.py
+          python3 sprint26.py test
       - name: Restore forecast ledger backup
         uses: actions/cache/restore@v4
         continue-on-error: true
@@ -109,12 +111,18 @@ jobs:
           .risk/bin/python sprint22.py run --out site
           .risk/bin/python sprint24.py run --out site
           .risk/bin/python sprint25.py run --out site
+          HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=60 "$PY" sprint26.py collect --out site
+          python3 sprint26.py run --out site
+          for f in research-agent.json research-agent.html research-daily.txt research-weekly.txt; do test -s "site/$f"; done
+          grep -qF 'href="research-agent.html"' site/index.html
+          python3 -c 'import pathlib,re; p=pathlib.Path("site/research-agent.html").read_text(); pathlib.Path("/tmp/research-agent.js").write_text(re.findall(r"<script>(.*?)</script>",p,re.S)[-1])'
+          node --check /tmp/research-agent.js
           for f in supervision.json supervision.html; do test -s "site/$f"; done
           grep -qF 'href="supervision.html"' site/index.html
           grep -qF 'href="supervision.html"' site/mlops.html
           for f in registry.json registry.html; do test -s "site/$f"; done
           grep -qF 'href="registry.html"' site/mlops.html
-          test "$(find site -type f | wc -l)" -eq 40
+          test "$(find site -type f | wc -l)" -eq 44
           for f in mlops.json mlops.html; do test -s "site/$f"; done
           grep -qF 'href="mlops.html"' site/optimization.html
           for f in optimization.json optimization.html; do test -s "site/$f"; done
