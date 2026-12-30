@@ -1,4 +1,4 @@
-name: SignalBoard Sprint35 portfolio optimization and AI allocation
+name: SignalBoard Sprint36 unified navigation and data reliability
 on:
   workflow_dispatch:
   schedule:
@@ -29,6 +29,7 @@ jobs:
           python3 -m unittest -v test_news test_bulk test_window
           python3 sentiment_news.py --self-test
           python3 market_data.py --self-test
+          python3 sprint36.py test
       - name: Prepare CPU inference (free standard runner)
         continue-on-error: true
         timeout-minutes: 8
@@ -302,6 +303,8 @@ jobs:
           grep -qF 'href="risk.html"' site/index.html
           grep -qF "connect-src 'none'" site/research.html
           ! grep -qF "window.__SIGNALBOARD_RESEARCH__=" site/research.html
+      - name: Apply unified UI and validate all public pages
+        run: python3 sprint36.py build --out site
       - name: Save stress market history cache
         if: always()
         uses: actions/cache/save@v4
