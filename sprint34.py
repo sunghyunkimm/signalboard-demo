@@ -77,7 +77,7 @@ def series(row):
 def align_fx(price,fx):
     if price.empty or fx.empty:return pd.Series(dtype=float)
     # Same-day official reference or last earlier FX, max 4 calendar days. EOD retrospective, not executable intraday signal.
-    m=pd.merge_asof(price.rename('p').reset_index(names='date'),fx.rename('fx').reset_index(names='fxdate'),left_on='date',right_on='fxdate',direction='backward',tolerance=pd.Timedelta(days=4));return (m.set_index('date').p*m.set_index('date').fx).dropna()
+    m=pd.merge_asof(price.rename('p').rename_axis('date').reset_index(),fx.rename('fx').rename_axis('fxdate').reset_index(),left_on='date',right_on='fxdate',direction='backward',tolerance=pd.Timedelta(days=4));return (m.set_index('date').p*m.set_index('date').fx).dropna()
 
 def weekly(s):
     if s.empty:return s
