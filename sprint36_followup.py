@@ -8,6 +8,53 @@ def load(p):
     try:return json.loads(p.read_text(encoding='utf8'))
     except (OSError,ValueError):return {}
 
+# Fast observation universe: exact product names or distinctive phrases, not broad themes.
+FAST_TERMS = {
+    'NVDA': r'\bnvidia\b|엔비디아', 'AAPL': r'\bapple(?: inc\b| stock\b| shares\b)|\biphone\b|애플',
+    'MSFT': r'\bmicrosoft\b|마이크로소프트', 'AMD': r'\badvanced micro devices\b|\bAMD\b|에이엠디',
+    '005930': r'\bsamsung electronics\b|삼성전자', '000660': r'\bsk hynix\b|SK하이닉스|에스케이하이닉스',
+    '035420': r'\bnaver\b|네이버', '035720': r'\bkakao(?: corp\b| stock\b| shares\b)|카카오(?!톡)',
+    'AMZN': r'\bamazon(?:\.com| stock\b| shares\b| web services\b)|아마존',
+    'GOOGL': r'\balphabet(?: inc\b| stock\b| shares\b)|\bgoogle\b|알파벳|구글',
+    'TSLA': r'\btesla\b|테슬라', '069500': r'\bkodex\s*200\b|코덱스\s*200',
+    '360750': r'\btiger\s*(?:미국\s*)?s[&＆]p\s*500\b|타이거\s*미국\s*s[&＆]p\s*500',
+    'SPY': r'\bspdr\s*s[&＆]p\s*500\b|\bSPY\s+ETF\b',
+    'QQQ': r'\binvesco\s+qqq\b|\bqqq\s+etf\b', 'SOXX': r'\bishares\s+semiconductor\s+etf\b|\bsoxx\s+etf\b',
+    'KOSPI': r'\bkospi\b|코스피', 'KOSDAQ': r'\bkosdaq\b|코스닥',
+    'SPX': r'\bs[&＆]p\s*500\b|\bstandard\s*&\s*poor.s\s*500\b',
+    'IXIC': r'\bnasdaq\s+composite\b|나스닥\s*종합',
+}
+FAST_LIMIT=20
+FAST_VERSION='marketwide-v1'
+_ORIGINAL_REUSE=sn.reuse
+
+def fast_reuse(prior):
+    # Existing validator works on 160 rows at a time; do not silently drop later tickers.
+    rows=prior.get('articles',[])[:2000]; out={}
+    for i in range(0,len(rows),160):
+        out.update(_ORIGINAL_REUSE({**prior,'articles':rows[i:i+160]}))
+    return out
+
+def fast_validate(data):
+    expected={(ticker,lang) for ticker in FAST_TERMS for lang in sn.MODELS}
+    feeds=data['feeds']
+    assert data['schema']=='signalboard-live-v1' and len(feeds)==len(expected)
+    assert {(f['ticker'],f['language']) for f in feeds}==expected
+    for f in feeds:
+        rows=f['articles']; assert f['status'] in ('ok','stale','unavailable')
+        assert f['observed_count']==len(rows)<=FAST_LIMIT
+        assert f['domain_count']==len({r['domain'] for r in rows})
+        assert len({r['id'] for r in rows})==len(rows)
+        assert all(set(r)=={'id','url','domain','seen_at','language'} and r['language']==f['language'] for r in rows)
+    return data
+
+def collect_fast(prior):
+    # Only patch the isolated fast-news process. Full daily research keeps its definitions.
+    from unittest.mock import patch
+    patterns={k:re.compile(v,re.I) for k,v in FAST_TERMS.items()}
+    with patch.multiple(sn.bulk,SYMBOLS=FAST_TERMS,PATTERNS=patterns), patch.multiple(sn.window,SYMBOLS=FAST_TERMS,LIMIT=FAST_LIMIT,MAX_BACKFILL=4,MAX_INCREMENT=4,validate=fast_validate):
+        return sn.collect_with_titles(prior)
+
 def build_snapshot(live, scores, previous):
     old={(x['ticker'],x['language'],x['id']):x for x in previous.get('articles',[])}
     by={(x['language'],x['id']):x for x in scores['articles']}
@@ -20,12 +67,17 @@ def build_snapshot(live, scores, previous):
             seen.add(key);last=old.get(key,{})
             a={**x,'ticker':key[0],'collected_at':last.get('collected_at') or attempt,'collection_origin':'fast pipeline first observation','published_at':None,'headline':None,'issue':None,'relevance':'indexed sample; not verified','sentiment':by.get(key[1:],{'status':'unavailable'})}
             articles.append(a)
+    # Keep only failed feed's previous rows; do not starve quiet assets with a global cap.
     complete=all(f['status']=='ok' for f in feeds)
-    # Keep the last known rows on total or partial source failure; no fake scores.
-    if not complete:
-        articles.extend(x for k,x in old.items() if k not in seen)
+    failed={(f['ticker'],f['language']) for f in feeds if f['status']!='ok'}
+    articles.extend(x for k,x in old.items() if k not in seen and k[:2] in failed)
     articles.sort(key=lambda r:r['seen_at'],reverse=True)
-    return {'schema':SCHEMA,'source':'GDELT GKG 2.1','attempted_at':attempt,'last_success_at':attempt if complete else previous.get('last_success_at'),'status':'ok' if complete else 'stale' if articles else 'unavailable','feeds':feeds,'articles':articles[:320],'new_observations':sum((x['ticker'],x['language'],x['id']) not in old for x in articles),'new_scored':sum(v['new_scored'] for v in scores['models'].values()),'scope':'Observed news index; no publisher headlines, publication times or unverified issues; no changes to daily forecasts.'}
+    counts={}; bounded=[]
+    for a in articles:
+        k=(a['ticker'],a['language']); counts[k]=counts.get(k,0)+1
+        if counts[k]<=FAST_LIMIT:bounded.append(a)
+    articles=bounded
+    return {'schema':SCHEMA,'source':'GDELT GKG 2.1','attempted_at':attempt,'last_success_at':attempt if complete else previous.get('last_success_at'),'status':'ok' if complete else 'stale' if articles else 'unavailable','feeds':feeds,'articles':articles,'new_observations':sum((x['ticker'],x['language'],x['id']) not in old for x in articles),'new_scored':sum(v['new_scored'] for v in scores['models'].values()),'scope':'Observed news index; no publisher headlines, publication times or unverified issues; no changes to daily forecasts.'}
 
 def fast(out):
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
@@ -33,12 +85,23 @@ def fast(out):
     # Start from the last published Pages snapshot if the independent branch is empty.
     if not prior:prior=sn.get_prior(sn.bulk.OLD)
     if not scoreprior:scoreprior=sn.get_prior(sn.OLD)
-    if any(x.get('status')=='unavailable' for x in scoreprior.get('models',{}).values()):
+    if prior.get('fast_version')!=FAST_VERSION or any(x.get('status')=='unavailable' for x in scoreprior.get('models',{}).values()):
         prior.pop('scope_id',None)  # bounded retry for titles that could not be scored
-    live,titles=sn.collect_with_titles(prior)
-    old=sn.reuse(scoreprior)
+    live,titles=collect_fast(prior)
+    live['fast_version']=FAST_VERSION
+    old=fast_reuse(scoreprior)
     new_titles={k:v for k,v in titles.items() if k not in old}
-    scores=sn.analyze(live,new_titles,scoreprior)
+    from unittest.mock import patch
+    with patch.object(sn,'reuse',fast_reuse):
+        scores=sn.analyze(live,new_titles,scoreprior)
+    # Retain scored keys from recent prior observations even if not in current collection.
+    present={(r['language'],r['id']) for r in scores['articles']}
+    for r in scoreprior.get('articles',[]):
+        key=(r.get('language'),r.get('id'))
+        if key not in present and key in old and len(scores['articles'])<2000:
+            scores['articles'].append({'language':key[0],'id':key[1],**old[key]});present.add(key)
+    # observed_count/scored_count describe active observations; cache rows are separate metadata.
+    scores['cache_count']=len(scores['articles'])
     snap=build_snapshot(live,scores,previous)
     for name,data in [('live.json',live),('sentiment.json',scores),('news-live.json',snap)]:sn.write_json(out/name,data)
     print(json.dumps({k:v for k,v in snap.items() if k!='articles'},ensure_ascii=False))
@@ -51,7 +114,7 @@ async function platform(){if(platformData)return platformData;const r=await fetc
 function quality(q){return ({ok:'정상',ready:'정상',stale:'갱신 지연',unavailable:'수집 실패',missing:'데이터 부족'})[q]||q||'미확인'}
 function riskHome(box){const panel=mk('section',undefined,'panel sb36-fast-news'),body=mk('div');panel.append(mk('h2','종목별 위험 신호'),mk('p','기존 일봉 모델의 발행 기록이며 최신 뉴스로 즉시 재계산하지 않습니다.'),body);body.textContent='공개 위험 분석 데이터 읽는 중…';box.after(panel);platform().then(d=>{body.replaceChildren(mk('p','분석 데이터 생성 '+fmt(d.generated_at)));let all=d.assets.slice().sort((a,b)=>Number(b.prediction?.alert===true)-Number(a.prediction?.alert===true));for(const a of all.slice(0,6)){let p=a.prediction,r=mk('article',undefined,'sb36-news-row');r.append(link('marketwide.html?ticker='+encodeURIComponent(a.ticker),a.name+' ('+a.ticker+')'),mk('p','가격 '+quality(a.quality)+' · 거래일 '+(a.latest_price||'미수집')));r.append(mk('p',p&&Number.isFinite(p.score)&&p.issued_at?(p.alert?'경보':'기준 미만')+' · '+p.model+' · 점수 '+p.score.toFixed(3)+' · 발행 '+fmt(p.issued_at)+' · 기준일 '+p.date:'예측 발행 보류'));body.append(r)}}).catch(()=>body.textContent='위험 데이터 읽기 실패 · 판단 보류')}
 function link(url,label){const a=mk('a',label);a.href=url;return a}
-function renderNews(b){const d=newsData,t=b.ticker?.();b.rows.replaceChildren();if(!d){b.status.textContent='경량 뉴스 데이터를 아직 읽지 못했습니다. 기존 분석은 유지됩니다.';return}const elapsed=(Date.now()-Date.parse(d.attempted_at))/6e4,delay=!(elapsed>=0&&elapsed<=20);b.status.textContent=(d.status==='ok'?(delay?'갱신 지연':'정상 수집'):d.status==='stale'?'수집 실패 · 마지막 정상 데이터 유지':'수집 실패 · 데이터 없음')+' | 수집 시도 '+fmt(d.attempted_at)+' | 마지막 정상 '+fmt(d.last_success_at)+' | 새 관측 '+d.new_observations+'건 · 신규 분석 '+d.new_scored+'건';let rows=d.articles.filter(a=>!t||a.ticker===t);if(!rows.length){b.rows.append(mk('p','이 종목의 최신 뉴스 표본이 없거나 경량 수집 범위 밖입니다. 판단 보류.'));return}for(const a of rows.slice(0,b.limit||12)){const item=mk('article',undefined,'sb36-news-row'),heading=mk('b',a.headline||'기사 제목 미공개 · '+a.domain);item.append(heading,mk('p',a.ticker+' · '+a.language+' | 발행 '+fmt(a.published_at)+' | 관측 '+fmt(a.seen_at)+' | 첫 경량 수집 '+fmt(a.collected_at)));const s=a.sentiment||{};item.append(mk('p',s.status==='scored'?'제목 감성: '+s.label+' ('+Number(s.score).toFixed(3)+') · 종목 관련성 및 핵심 이슈 미검증, 판단 보류':'감성 및 핵심 이슈 판단 보류'));try{const u=new URL(a.url);if(['https:','http:'].includes(u.protocol)){let l=link(u.href,'원문 보기');l.target='_blank';l.rel='noopener noreferrer';item.append(l)}}catch(e){}b.rows.append(item)}}
+function renderNews(b){const d=newsData,t=b.ticker?.();b.rows.replaceChildren();if(!d){b.status.textContent='경량 뉴스 데이터를 아직 읽지 못했습니다. 기존 분석은 유지됩니다.';return}const elapsed=(Date.now()-Date.parse(d.attempted_at))/6e4,delay=!(elapsed>=0&&elapsed<=20);b.status.textContent=(d.status==='ok'?(delay?'갱신 지연':'정상 수집'):d.status==='stale'?'수집 실패 · 마지막 정상 데이터 유지':'수집 실패 · 데이터 없음')+' | 수집 시도 '+fmt(d.attempted_at)+' | 마지막 정상 '+fmt(d.last_success_at)+' | 새 관측 '+d.new_observations+'건 · 신규 분석 '+d.new_scored+'건';if(t){const feeds=(d.feeds||[]).filter(f=>f.ticker===t);if(feeds.length)b.status.textContent+=' | 종목별 '+feeds.map(f=>f.language+': '+(f.status==='ok'?(f.observed_count?'정상':'데이터 부족'):f.status==='stale'?'수집 실패 · 이전 표본':'수집 실패')+' ('+(f.observed_count??0)+'건)').join(' / ')}let rows=d.articles.filter(a=>!t||a.ticker===t);if(!rows.length){b.rows.append(mk('p','이 종목의 최신 뉴스 표본이 없습니다. 수집 상태를 확인해 주세요. 판단 보류.'));return}for(const a of rows.slice(0,b.limit||12)){const item=mk('article',undefined,'sb36-news-row'),heading=mk('b',a.headline||'기사 제목 미공개 · '+a.domain);item.append(heading,mk('p',a.ticker+' · '+a.language+' | 발행 '+fmt(a.published_at)+' | 관측 '+fmt(a.seen_at)+' | 첫 경량 수집 '+fmt(a.collected_at)));const s=a.sentiment||{};item.append(mk('p',s.status==='scored'?'제목 감성: '+s.label+' ('+Number(s.score).toFixed(3)+') · 종목 관련성 및 핵심 이슈 미검증, 판단 보류':'감성 및 핵심 이슈 판단 보류'));try{const u=new URL(a.url);if(['https:','http:'].includes(u.protocol)){let l=link(u.href,'원문 보기');l.target='_blank';l.rel='noopener noreferrer';item.append(l)}}catch(e){}b.rows.append(item)}}
 async function refreshNews(){if(fetching)return;fetching=true;for(const b of boxes){b.button.disabled=true;b.status.textContent='공개 뉴스 JSON 재조회 중…'}try{const r=await fetch(raw,{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();if(d.schema!=='signalboard-news-fast-v1'||!Array.isArray(d.articles)||!Number.isFinite(Date.parse(d.attempted_at)))throw Error('schema');newsData=d;for(const b of boxes)renderNews(b)}catch(e){for(const b of boxes){renderNews(b);b.status.textContent='재조회 실패 · '+b.status.textContent}}finally{fetching=false;for(const b of boxes)b.button.disabled=false}}
 function newsBox(ticker,limit){const box=mk('section',undefined,'panel sb36-fast-news'),h=mk('h2','최신 뉴스 관측'),status=mk('p','뉴스 데이터 로딩 중…'),button=mk('button','공개 뉴스 JSON 다시 읽기'),rows=mk('div');status.setAttribute('role','status');button.type='button';button.onclick=refreshNews;box.append(h,status,button,mk('p','5분 예약 목표 · 제공처 갱신 및 스케줄 지연 가능. 발행 시각과 관측 시각을 구분하며 일봉 AI 예측 점수와 별개입니다.'),rows);boxes.push({ticker,limit,button,status,rows});return box}
 if(path==='index.html'||path==='news.html'){const box=newsBox(null,path==='index.html'?5:20);const h=$('h1',main);if(h)h.after(box);else main.prepend(box);if(path==='index.html'){let l=mk('p');l.append(link('marketwide.html','종목별 위험 신호 및 데이터 상태 확인'));box.append(l);riskHome(box)}}
@@ -98,6 +161,11 @@ def test():
     stale=build_snapshot(live,scores,first);assert stale['status']=='stale' and len(stale['articles'])==1 and stale['last_success_at']==first['last_success_at'] and stale['new_observations']==0
     with tempfile.TemporaryDirectory() as tmp:
         p=Path(tmp)/'test.js';p.write_text(re.search(r'<script[^>]*>(.*)</script>',JS,re.S)[1]);subprocess.run(['node','--check',str(p)],check=True)
-    print('Follow-up: missing data, failure retention, no invented dates and JavaScript syntax passed')
+    assert len(FAST_TERMS)==20
+    full={'schema':'signalboard-live-v1','feeds':[{'ticker':t,'language':l,'status':'ok','articles':[],'observed_count':0,'domain_count':0} for t in FAST_TERMS for l in sn.MODELS]}
+    assert len(fast_validate(full)['feeds'])==40
+    rows=[{'id':f'{i:024x}','language':'English',**sn.prediction({'positive':.6,'negative':.2,'neutral':.2},sn.MODELS['English'],'test')} for i in range(200)]
+    assert len(fast_reuse({'schema':sn.SCHEMA,'articles':rows}))==200
+    print('Follow-up: 20 assets / 40 feeds, cache beyond 160, failure retention, no invented dates and JavaScript syntax passed')
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('command',choices=['test','fast','apply']);p.add_argument('--out',default='site');a=p.parse_args();test() if a.command=='test' else fast(a.out) if a.command=='fast' else apply(a.out)
