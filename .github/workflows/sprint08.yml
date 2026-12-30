@@ -1,4 +1,4 @@
-name: SignalBoard Sprint23 MLOps prospective tracking
+name: SignalBoard Sprint24 MLflow model governance
 on:
   workflow_dispatch:
   schedule:
@@ -39,7 +39,7 @@ jobs:
       - name: Prepare public LightGBM experiment (free CPU)
         run: |
           python3 -m venv .risk
-          .risk/bin/python -m pip install --disable-pip-version-check lightgbm==4.7.0 scikit-learn==1.8.0 "pandas>=2.2,<3" "pandas-market-calendars>=5,<6" "openpyxl>=3.1,<4" "xgboost-cpu>=2.1,<4" "optuna>=4.2,<5"
+          .risk/bin/python -m pip install --disable-pip-version-check lightgbm==4.7.0 scikit-learn==1.8.0 "pandas>=2.2,<3" "pandas-market-calendars>=5,<6" "openpyxl>=3.1,<4" "xgboost-cpu>=2.1,<4" "optuna>=4.2,<5" "mlflow>=3.5,<4"
           .risk/bin/python risk_engine.py --self-test
           python3 -m py_compile sprint12.py
           .risk/bin/python sprint12.py test
@@ -65,6 +65,8 @@ jobs:
           .risk/bin/python sprint22.py test
           python3 -m py_compile sprint23.py
           .risk/bin/python sprint23.py test
+          python3 -m py_compile sprint24.py
+          .risk/bin/python sprint24.py test
       - name: Restore forecast ledger backup
         uses: actions/cache/restore@v4
         continue-on-error: true
@@ -72,6 +74,12 @@ jobs:
           path: .mlops-state/ledger.json
           key: mlops-ledger-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: mlops-ledger-v1-
+      - name: Restore MLflow registry and model artifacts
+        uses: actions/cache/restore@v4
+        with:
+          path: .registry-state
+          key: registry-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: registry-v1-
       - name: Build allowlisted public files
         run: |
           mkdir -p site
@@ -97,8 +105,10 @@ jobs:
           .risk/bin/python sprint20.py run --out site
           .risk/bin/python sprint21.py run --out site
           .risk/bin/python sprint22.py run --out site
-          .risk/bin/python sprint23.py run --out site
-          test "$(find site -type f | wc -l)" -eq 36
+          .risk/bin/python sprint24.py run --out site
+          for f in registry.json registry.html; do test -s "site/$f"; done
+          grep -qF 'href="registry.html"' site/mlops.html
+          test "$(find site -type f | wc -l)" -eq 38
           for f in mlops.json mlops.html; do test -s "site/$f"; done
           grep -qF 'href="mlops.html"' site/optimization.html
           for f in optimization.json optimization.html; do test -s "site/$f"; done
@@ -156,3 +166,10 @@ jobs:
         with:
           path: .mlops-state/ledger.json
           key: mlops-ledger-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save published MLflow registry and model artifacts
+        if: steps.deployment.outcome == 'success' || steps.retry_deployment.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: .registry-state
+          key: registry-v1-${{ github.run_id }}-${{ github.run_attempt }}
