@@ -1,4 +1,4 @@
-name: SignalBoard Sprint21 walk-forward research
+name: SignalBoard Sprint22 optimization and ensemble
 on:
   workflow_dispatch:
   schedule:
@@ -39,7 +39,7 @@ jobs:
       - name: Prepare public LightGBM experiment (free CPU)
         run: |
           python3 -m venv .risk
-          .risk/bin/python -m pip install --disable-pip-version-check lightgbm==4.7.0 scikit-learn==1.8.0 "pandas>=2.2,<3" "pandas-market-calendars>=5,<6" "openpyxl>=3.1,<4" "xgboost-cpu>=2.1,<4"
+          .risk/bin/python -m pip install --disable-pip-version-check lightgbm==4.7.0 scikit-learn==1.8.0 "pandas>=2.2,<3" "pandas-market-calendars>=5,<6" "openpyxl>=3.1,<4" "xgboost-cpu>=2.1,<4" "optuna>=4.2,<5"
           .risk/bin/python risk_engine.py --self-test
           python3 -m py_compile sprint12.py
           .risk/bin/python sprint12.py test
@@ -61,6 +61,8 @@ jobs:
           .risk/bin/python sprint20.py test
           python3 -m py_compile sprint21.py
           .risk/bin/python sprint21.py test
+          python3 -m py_compile sprint22.py
+          .risk/bin/python sprint22.py test
       - name: Build allowlisted public files
         run: |
           mkdir -p site
@@ -85,7 +87,10 @@ jobs:
           .risk/bin/python sprint18.py run --out site
           .risk/bin/python sprint20.py run --out site
           .risk/bin/python sprint21.py run --out site
-          test "$(find site -type f | wc -l)" -eq 32
+          .risk/bin/python sprint22.py run --out site
+          test "$(find site -type f | wc -l)" -eq 34
+          for f in optimization.json optimization.html; do test -s "site/$f"; done
+          grep -qF 'href="optimization.html"' site/walkforward.html
           for f in walkforward.json walkforward.html; do test -s "site/$f"; done
           grep -qF 'href="walkforward.html"' site/platform.html
           for f in globalrisk.json globalrisk.html; do test -s "site/$f"; done
