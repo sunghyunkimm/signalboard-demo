@@ -1,0 +1,84 @@
+name: SignalBoard UI-only refresh from successful Pages artifact
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: 'Successful full research workflow run ID (same repository)'
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+  pages: write
+  id-token: write
+concurrency:
+  group: sprint08-pages
+  cancel-in-progress: false
+jobs:
+  refresh-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url || steps.retry_deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify source is a completed successful full analysis
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.source_run }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '.conclusion + " " + .path' | grep -x 'success .github/workflows/sprint08.yml'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run }}
+          name: github-pages
+          path: prior-artifact
+      - name: Update presentation only and verify data unchanged
+        run: |
+          python3 sprint36.py test
+          python3 sprint36_followup.py test
+          python3 - <<'PY'
+          import hashlib, json, tarfile
+          from pathlib import Path
+          import sprint36 as ui
+          import sprint36_followup as follow
+          site=Path('site');site.mkdir()
+          with tarfile.open('prior-artifact/artifact.tar') as t:t.extractall(site,filter='data')
+          files={p.relative_to(site).as_posix() for p in site.rglob('*') if p.is_file()}
+          assert len(files)==67,files
+          hashes={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in site.rglob('*') if p.is_file() and p.suffix!='.html'}
+          index=site/'index.html';index.write_text(ui.transform(Path('sprint10.html').read_text(encoding='utf8'),'index.html'),encoding='utf8')
+          for p in site.glob('*.html'):
+              old=p.read_text(encoding='utf8')
+              if 'data-sb36="v1"' not in old:p.write_text(ui.transform(old,p.name),encoding='utf8')
+          follow.apply(site)
+          assert {p.relative_to(site).as_posix() for p in site.rglob('*') if p.is_file()}==files
+          assert all(hashlib.sha256(Path(p).read_bytes()).hexdigest()==h for p,h in hashes.items())
+          assert '공개 시세·거시 JSON 다시 읽기' in index.read_text(encoding='utf8')
+          print('Verified unchanged data files:',len(hashes),'original artifact files:',len(files))
+          PY
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+          retention-days: 1
+      - name: Wait for Pages artifact indexing
+        run: sleep 15
+      - uses: actions/deploy-pages@v4
+        id: deployment
+        continue-on-error: true
+      - name: Wait before retrying transient Pages publication
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 20
+      - uses: actions/deploy-pages@v4
+        id: retry_deployment
+        if: steps.deployment.outcome == 'failure'
