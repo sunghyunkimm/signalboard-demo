@@ -1,6 +1,11 @@
 name: SignalBoard lightweight news observations
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'sprint36_followup.py'
+      - '.github/workflows/news-fast.yml'
   schedule:
     - cron: '3,8,13,18,23,28,33,38,43,48,53,58 * * * *'
   workflow_run:
@@ -74,6 +79,12 @@ jobs:
           data['operation']=op
           tmp=p.with_suffix('.tmp');tmp.write_text(json.dumps(data,ensure_ascii=False,allow_nan=False),encoding='utf8');tmp.replace(p)
           print('News operation:',json.dumps(op))
+          lines=['## News collection health',f"- Trigger: {event}",f"- Attempted UTC: {data['attempted_at']}",f"- Last normal GDELT collection: {data.get('last_success_at') or 'unconfirmed'}",f"- Collection status: {data['status']}",f"- New observations / scored: {data['new_observations']} / {data['new_scored']}",f"- Last actual scheduled run: {op['last_scheduled_run_at'] or 'unconfirmed'}",f"- Last successful scheduled run: {op['last_scheduled_ok_at'] or 'unconfirmed'}"]
+          for lang in ('English','Korean'):
+              fs=[f for f in data['feeds'] if f['language']==lang]
+              lines.append(f"- GDELT {lang}: {sum(f['status']=='ok' for f in fs)}/{len(fs)} feeds OK")
+          for source in data.get('sources',[]):lines.append(f"- RSS {source['name']}: {source['status']} ({source.get('matched',0)} matched)")
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as output:output.write('\n'.join(lines)+'\n')
           PY
       - name: Publish only validated public metadata to isolated branch
         run: |
