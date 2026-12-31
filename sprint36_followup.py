@@ -48,14 +48,161 @@ def fast_validate(data):
         assert all(set(r)=={'id','url','domain','seen_at','language'} and r['language']==f['language'] for r in rows)
     return data
 
+
+# Official published RSS endpoints: non-commercial research, no headline/body persistence.
+RSS_SOURCES = (
+    ('etoday-market','Korean','https://rss.etoday.co.kr/eto/market_news.xml'),
+    ('etoday-industry','Korean','https://rss.etoday.co.kr/eto/industry_news.xml'),
+    ('koreatimes-business','English','https://feed.koreatimes.co.kr/k/business.xml'),
+    ('fed-press','English','https://www.federalreserve.gov/feeds/press_all.xml'),
+)
+
+def safe_batch_time(advertised, now):
+    # Never read an archive timestamp from the future. Only bounded near-future manifest recovery.
+    if advertised < now-dt.timedelta(hours=24) or advertised > now+dt.timedelta(minutes=30):
+        raise ValueError('manifest outside 24h/30m window')
+    while advertised > now:
+        advertised -= dt.timedelta(minutes=15)
+    return advertised
+
+def fast_window(prior=None):
+    # Separate from the daily model's GDELT collector. Archive checksum verified when advertised;
+    # older archives use ZIP CRC and existing archive/record validation, never a fabricated checksum.
+    import hashlib, zipfile
+    from urllib.error import HTTPError
+    w=sn.window; prior=prior or {}; started=w.now(); groups=[]
+    for lang,filename in w.FEEDS.items():
+        rows={t:[] for t in FAST_TERMS}; status='ok'; error=None; batch=None; successes=failures=0
+        try:
+            endpoint,size,md5=w.manifest(w.download(w.BASE+filename,50000),lang)
+            advertised=dt.datetime.strptime(re.search(r'\d{14}',endpoint).group(),'%Y%m%d%H%M%S').replace(tzinfo=dt.timezone.utc)
+            latest=safe_batch_time(advertised,started); batch=latest.strftime('%Y%m%d%H%M%S')
+            old=w.prior_batch(prior,lang)
+            n=4 if old is None else min(4,max(0,int((latest-old).total_seconds()//900)))
+            if old is not None and old>latest:
+                raise ValueError('manifest older than last valid cursor')
+            if advertised!=latest: error='future_manifest_previous_batch'
+            for i in range(n):
+                moment=latest-dt.timedelta(minutes=15*i)
+                suffix='.translation.gkg.csv.zip' if lang=='Korean' else '.gkg.csv.zip'
+                try:
+                    blob=w.download(w.BASE+moment.strftime('%Y%m%d%H%M%S')+suffix,25000000)
+                    if moment==advertised and (len(blob)!=size or hashlib.md5(blob).hexdigest()!=md5):
+                        raise ValueError('archive checksum mismatch')
+                    parsed=w.parse_archive(blob,lang,started)
+                    successes+=1
+                    for t in FAST_TERMS: rows[t].extend(parsed[t])
+                except (OSError,ValueError,TypeError,UnicodeError,zipfile.BadZipFile) as exc:
+                    failures+=1;error='HTTP '+str(exc.code) if isinstance(exc,HTTPError) else str(exc)[:100] if isinstance(exc,ValueError) else type(exc).__name__
+                    if isinstance(exc,HTTPError) and exc.code in (403,429): break
+            if failures: status='stale' if successes else 'unavailable'
+        except (OSError,ValueError,TypeError,UnicodeError,zipfile.BadZipFile) as exc:
+            status='unavailable';error='HTTP '+str(exc.code) if isinstance(exc,HTTPError) else str(exc)[:100] if isinstance(exc,ValueError) else type(exc).__name__
+        for t in FAST_TERMS:
+            merged={x['id']:x for x in w.previous_rows(prior,t,lang,started) if dt.datetime.fromisoformat(x['seen_at'])>=started-dt.timedelta(hours=24)}
+            merged.update({x['id']:x for x in rows[t] if dt.datetime.fromisoformat(x['seen_at'])<=started})
+            articles=sorted(merged.values(),key=lambda x:x['seen_at'],reverse=True)[:FAST_LIMIT]
+            groups.append({'ticker':t,'language':lang,'status':'stale' if status!='ok' and articles else status,'error':error,'batch_id':batch,'batches_read':successes,'batches_failed':failures,'observed_count':len(articles),'domain_count':len({x['domain'] for x in articles}),'articles':articles})
+    return fast_validate({'schema':'signalboard-live-v1','scope_id':'gkg_window_v2','source':'GDELT GKG 2.1','source_url':'https://www.gdeltproject.org/','attempted_at':w.iso(started),'feeds':groups})
+
+
+def parse_rss(blob,lang,now):
+    import xml.etree.ElementTree as ET
+    from email.utils import parsedate_to_datetime
+    if b'<!DOCTYPE' in blob.upper() or b'<!ENTITY' in blob.upper(): raise ValueError('unsafe RSS XML')
+    root=ET.fromstring(blob)
+    if root.tag.rsplit('}',1)[-1]!='rss': raise ValueError('unsupported RSS format')
+    channel=root.find('channel')
+    if channel is None: raise ValueError('missing channel')
+    for item in channel.findall('item')[:100]:
+        title=' '.join((item.findtext('title') or '').split())[:512]
+        url=(item.findtext('link') or '').strip()
+        try:
+            published=parsedate_to_datetime(item.findtext('pubDate') or '')
+            if published.tzinfo is None: continue
+            published=published.astimezone(dt.timezone.utc)
+        except (ValueError,TypeError,OverflowError): continue
+        if not now-dt.timedelta(hours=24)<=published<=now: continue
+        if lang=='Korean' and len(sn.HANGUL.findall(title))<3: continue
+        if lang=='English' and (sn.HANGUL.search(title) or len(re.findall(r'[A-Za-z]',title))<5): continue
+        row=sn.bulk.normalize({'url':url,'seendate':published.strftime('%Y%m%dT%H%M%SZ'),'language':lang},now,lang)
+        if row:
+            yield row,title,sn.bulk.iso(published)
+
+
+def add_rss(live,titles,previous):
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.request import Request,urlopen
+    from urllib.error import HTTPError
+    started=dt.datetime.fromisoformat(live['attempted_at']); prior={x['name']:x for x in previous.get('sources',[])}
+    old={ (a['language'],a['id']):a for a in previous.get('articles',[]) }
+    states=[]; metadata={}; additions={}
+    def fetch(spec):
+        name,lang,url=spec; last=prior.get(name,{})
+        state={'name':name,'language':lang,'url':url,'status':'unavailable','matched':0,'last_success_at':last.get('last_success_at'),'etag':last.get('etag'),'modified':last.get('modified'),'retry_at':last.get('retry_at')}
+        try:
+            if state['retry_at'] and dt.datetime.fromisoformat(state['retry_at'])>started:
+                state['status']='backoff';return state,[]
+            headers={'User-Agent':'SignalBoard-capstone/1.0 (noncommercial academic RSS metadata)','Accept':'application/rss+xml, application/xml, text/xml'}
+            if state['etag']:headers['If-None-Match']=state['etag']
+            if state['modified']:headers['If-Modified-Since']=state['modified']
+            with urlopen(Request(url,headers=headers),timeout=12) as r:
+                blob=r.read(2000001)
+                if len(blob)>2000000:raise ValueError('RSS size limit')
+                parsed=list(parse_rss(blob,lang,started))
+                state.update(status='ok',last_success_at=live['attempted_at'],etag=r.headers.get('ETag'),modified=r.headers.get('Last-Modified'),retry_at=None,eligible=len(parsed))
+                return state,parsed
+        except HTTPError as exc:
+            if exc.code==304:state.update(status='not_modified',last_success_at=live['attempted_at'],retry_at=None)
+            else:
+                state['error']='HTTP '+str(exc.code)
+                if exc.code in (403,429):
+                    retry=started+dt.timedelta(hours=24 if exc.code==403 else 1)
+                    from email.utils import parsedate_to_datetime
+                    try:
+                        header=exc.headers.get('Retry-After','')
+                        requested=started+dt.timedelta(seconds=int(header)) if header.isdigit() else parsedate_to_datetime(header).astimezone(dt.timezone.utc)
+                        retry=max(retry,requested)
+                    except (TypeError,ValueError,OverflowError):pass
+                    state['retry_at']=sn.bulk.iso(retry)
+        except Exception as exc:state['error']=type(exc).__name__
+        return state,[]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for state,items in pool.map(fetch,RSS_SOURCES):
+            for row,title,published in items:
+                matched=[t for t,pattern in FAST_TERMS.items() if re.search(pattern,title,re.I)]
+                if not matched:continue
+                key=(row['language'],row['id']); prev=old.get(key,{})
+                row['seen_at']=prev.get('seen_at') or live['attempted_at']
+                metadata[key]={'published_at':published,'collection_origin':'official RSS: '+state['name']}
+                titles.setdefault(key,title)
+                for t in matched:additions.setdefault((t,row['language']),{})[row['id']]=row
+                state['matched']+=1
+            states.append(state)
+    # Preserve the last published RSS metadata while its original publication time remains within 24h.
+    for a in previous.get('articles',[]):
+        if not str(a.get('collection_origin','')).startswith('official RSS: '):continue
+        try:
+            if not started-dt.timedelta(hours=24)<=dt.datetime.fromisoformat(a['published_at'])<=started:continue
+            key=(a['language'],a['id']);metadata.setdefault(key,{'published_at':a['published_at'],'collection_origin':a['collection_origin']})
+            additions.setdefault((a['ticker'],a['language']),{}).setdefault(a['id'],{k:a[k] for k in ('id','url','domain','seen_at','language')})
+        except (KeyError,ValueError,TypeError):continue
+    for f in live['feeds']:
+        merged={r['id']:r for r in f['articles']}
+        for k,r in additions.get((f['ticker'],f['language']),{}).items():merged.setdefault(k,r)
+        f['articles']=sorted(merged.values(),key=lambda r:r['seen_at'],reverse=True)[:FAST_LIMIT]
+        f['observed_count']=len(f['articles']);f['domain_count']=len({r['domain'] for r in f['articles']})
+    return fast_validate(live),states,metadata
+
 def collect_fast(prior):
     # Only patch the isolated fast-news process. Full daily research keeps its definitions.
     from unittest.mock import patch
     patterns={k:re.compile(v,re.I) for k,v in FAST_TERMS.items()}
-    with patch.multiple(sn.bulk,SYMBOLS=FAST_TERMS,PATTERNS=patterns), patch.multiple(sn.window,SYMBOLS=FAST_TERMS,LIMIT=FAST_LIMIT,MAX_BACKFILL=4,MAX_INCREMENT=4,validate=fast_validate):
+    with patch.multiple(sn.bulk,SYMBOLS=FAST_TERMS,PATTERNS=patterns), patch.multiple(sn.window,SYMBOLS=FAST_TERMS,LIMIT=FAST_LIMIT,MAX_BACKFILL=4,MAX_INCREMENT=4,validate=fast_validate,collect_window=fast_window):
         return sn.collect_with_titles(prior)
 
-def build_snapshot(live, scores, previous):
+def build_snapshot(live, scores, previous, sources=None, metadata=None):
+    metadata=metadata or {}
     old={(x['ticker'],x['language'],x['id']):x for x in previous.get('articles',[])}
     by={(x['language'],x['id']):x for x in scores['articles']}
     articles=[];seen=set();feeds=[];attempt=live['attempted_at']
@@ -66,6 +213,8 @@ def build_snapshot(live, scores, previous):
             if key in seen:continue
             seen.add(key);last=old.get(key,{})
             a={**x,'ticker':key[0],'collected_at':last.get('collected_at') or attempt,'collection_origin':'fast pipeline first observation','published_at':None,'headline':None,'issue':None,'relevance':'indexed sample; not verified','sentiment':by.get(key[1:],{'status':'unavailable'})}
+            meta=metadata.get(key[1:]) or (last if str(last.get('collection_origin','')).startswith('official RSS: ') else {})
+            if meta:a.update({k:meta[k] for k in ('published_at','collection_origin') if k in meta})
             articles.append(a)
     # Keep only failed feed's previous rows; do not starve quiet assets with a global cap.
     complete=all(f['status']=='ok' for f in feeds)
@@ -77,7 +226,7 @@ def build_snapshot(live, scores, previous):
         k=(a['ticker'],a['language']); counts[k]=counts.get(k,0)+1
         if counts[k]<=FAST_LIMIT:bounded.append(a)
     articles=bounded
-    return {'schema':SCHEMA,'source':'GDELT GKG 2.1','attempted_at':attempt,'last_success_at':attempt if complete else previous.get('last_success_at'),'status':'ok' if complete else 'stale' if articles else 'unavailable','feeds':feeds,'articles':articles,'new_observations':sum((x['ticker'],x['language'],x['id']) not in old for x in articles),'new_scored':sum(v['new_scored'] for v in scores['models'].values()),'scope':'Observed news index; no publisher headlines, publication times or unverified issues; no changes to daily forecasts.'}
+    return {'schema':SCHEMA,'source':'GDELT GKG 2.1 + official RSS','sources':sources or [],'attempted_at':attempt,'last_success_at':attempt if complete else previous.get('last_success_at'),'status':'ok' if complete else 'stale' if articles else 'unavailable','feeds':feeds,'articles':articles,'new_observations':sum((x['ticker'],x['language'],x['id']) not in old for x in articles),'new_scored':sum(v['new_scored'] for v in scores['models'].values()),'scope':'Observed news index; no publisher headlines or unverified issues; RSS publication time only where supplied; no changes to daily forecasts.'}
 
 def fast(out):
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
@@ -88,6 +237,7 @@ def fast(out):
     if prior.get('fast_version')!=FAST_VERSION or any(x.get('status')=='unavailable' for x in scoreprior.get('models',{}).values()):
         prior.pop('scope_id',None)  # bounded retry for titles that could not be scored
     live,titles=collect_fast(prior)
+    live,sources,metadata=add_rss(live,titles,previous)
     live['fast_version']=FAST_VERSION
     old=fast_reuse(scoreprior)
     new_titles={k:v for k,v in titles.items() if k not in old}
@@ -102,7 +252,7 @@ def fast(out):
             scores['articles'].append({'language':key[0],'id':key[1],**old[key]});present.add(key)
     # observed_count/scored_count describe active observations; cache rows are separate metadata.
     scores['cache_count']=len(scores['articles'])
-    snap=build_snapshot(live,scores,previous)
+    snap=build_snapshot(live,scores,previous,sources,metadata)
     for name,data in [('live.json',live),('sentiment.json',scores),('news-live.json',snap)]:sn.write_json(out/name,data)
     print(json.dumps({k:v for k,v in snap.items() if k!='articles'},ensure_ascii=False))
 
@@ -114,7 +264,7 @@ async function platform(){if(platformData)return platformData;const r=await fetc
 function quality(q){return ({ok:'정상',ready:'정상',stale:'갱신 지연',unavailable:'수집 실패',missing:'데이터 부족'})[q]||q||'미확인'}
 function riskHome(box){const panel=mk('section',undefined,'panel sb36-fast-news'),body=mk('div');panel.append(mk('h2','종목별 위험 신호'),mk('p','기존 일봉 모델의 발행 기록이며 최신 뉴스로 즉시 재계산하지 않습니다.'),body);body.textContent='공개 위험 분석 데이터 읽는 중…';box.after(panel);platform().then(d=>{body.replaceChildren(mk('p','분석 데이터 생성 '+fmt(d.generated_at)));let all=d.assets.slice().sort((a,b)=>Number(b.prediction?.alert===true)-Number(a.prediction?.alert===true));for(const a of all.slice(0,6)){let p=a.prediction,r=mk('article',undefined,'sb36-news-row');r.append(link('marketwide.html?ticker='+encodeURIComponent(a.ticker),a.name+' ('+a.ticker+')'),mk('p','가격 '+quality(a.quality)+' · 거래일 '+(a.latest_price||'미수집')));r.append(mk('p',p&&Number.isFinite(p.score)&&p.issued_at?(p.alert?'경보':'기준 미만')+' · '+p.model+' · 점수 '+p.score.toFixed(3)+' · 발행 '+fmt(p.issued_at)+' · 기준일 '+p.date:'예측 발행 보류'));body.append(r)}}).catch(()=>body.textContent='위험 데이터 읽기 실패 · 판단 보류')}
 function link(url,label){const a=mk('a',label);a.href=url;return a}
-function renderNews(b){const d=newsData,t=b.ticker?.();b.rows.replaceChildren();if(!d){b.status.textContent='경량 뉴스 데이터를 아직 읽지 못했습니다. 기존 분석은 유지됩니다.';return}const elapsed=(Date.now()-Date.parse(d.attempted_at))/6e4,delay=!(elapsed>=0&&elapsed<=20);b.status.textContent=(d.status==='ok'?(delay?'갱신 지연':'정상 수집'):d.status==='stale'?'수집 실패 · 마지막 정상 데이터 유지':'수집 실패 · 데이터 없음')+' | 수집 시도 '+fmt(d.attempted_at)+' | 마지막 정상 '+fmt(d.last_success_at)+' | 새 관측 '+d.new_observations+'건 · 신규 분석 '+d.new_scored+'건';if(delay&&d.status!=='ok')b.status.textContent+=' | 갱신 지연';const op=d.operation;if(op){b.status.textContent+=' | 실행 '+({schedule:'예약',workflow_dispatch:'수동',workflow_run:'보조 실행'}[op.event]||'미확인')+' | 마지막 예약 실행 '+fmt(op.last_scheduled_run_at)+' | 마지막 예약 정상 수집 '+fmt(op.last_scheduled_ok_at)}else b.status.textContent+=' | 예약 실행 확인 정보 없음';if(t){const feeds=(d.feeds||[]).filter(f=>f.ticker===t);if(feeds.length)b.status.textContent+=' | 종목별 '+feeds.map(f=>f.language+': '+(f.status==='ok'?(f.observed_count?'정상':'데이터 부족'):f.status==='stale'?'수집 실패 · 이전 표본':'수집 실패')+' ('+(f.observed_count??0)+'건)').join(' / ')}let rows=d.articles.filter(a=>!t||a.ticker===t);if(!rows.length){b.rows.append(mk('p','이 종목의 최신 뉴스 표본이 없습니다. 수집 상태를 확인해 주세요. 판단 보류.'));return}for(const a of rows.slice(0,b.limit||12)){const item=mk('article',undefined,'sb36-news-row'),heading=mk('b',a.headline||'기사 제목 미공개 · '+a.domain);item.append(heading,mk('p',a.ticker+' · '+a.language+' | 발행 '+fmt(a.published_at)+' | 관측 '+fmt(a.seen_at)+' | 첫 경량 수집 '+fmt(a.collected_at)));const s=a.sentiment||{};item.append(mk('p',s.status==='scored'?'제목 감성: '+s.label+' ('+Number(s.score).toFixed(3)+') · 종목 관련성 및 핵심 이슈 미검증, 판단 보류':'감성 및 핵심 이슈 판단 보류'));try{const u=new URL(a.url);if(['https:','http:'].includes(u.protocol)){let l=link(u.href,'원문 보기');l.target='_blank';l.rel='noopener noreferrer';item.append(l)}}catch(e){}b.rows.append(item)}}
+function renderNews(b){const d=newsData,t=b.ticker?.();b.rows.replaceChildren();if(!d){b.status.textContent='경량 뉴스 데이터를 아직 읽지 못했습니다. 기존 분석은 유지됩니다.';return}const elapsed=(Date.now()-Date.parse(d.attempted_at))/6e4,delay=!(elapsed>=0&&elapsed<=20);b.status.textContent=(d.status==='ok'?(delay?'갱신 지연':'정상 수집'):d.status==='stale'?'수집 실패 · 마지막 정상 데이터 유지':'수집 실패 · 데이터 없음')+' | 수집 시도 '+fmt(d.attempted_at)+' | 마지막 정상 '+fmt(d.last_success_at)+' | 새 관측 '+d.new_observations+'건 · 신규 분석 '+d.new_scored+'건';if(delay&&d.status!=='ok')b.status.textContent+=' | 갱신 지연';const op=d.operation;if(op){b.status.textContent+=' | 실행 '+({schedule:'예약',workflow_dispatch:'수동',workflow_run:'보조 실행'}[op.event]||'미확인')+' | 마지막 예약 실행 '+fmt(op.last_scheduled_run_at)+' | 마지막 예약 정상 수집 '+fmt(op.last_scheduled_ok_at)}else b.status.textContent+=' | 예약 실행 확인 정보 없음';if(d.sources?.length)b.status.textContent+=' | RSS '+d.sources.map(s=>s.name+': '+({ok:'정상',not_modified:'변경 없음',backoff:'요청 대기',unavailable:'수집 실패'}[s.status]||'미확인')+' ('+s.matched+'건)').join(' / ');if(t){const feeds=(d.feeds||[]).filter(f=>f.ticker===t);if(feeds.length)b.status.textContent+=' | 종목별 '+feeds.map(f=>f.language+': '+(f.status==='ok'?(f.observed_count?'정상':'데이터 부족'):f.status==='stale'?'수집 실패 · 이전 표본':'수집 실패')+' ('+(f.observed_count??0)+'건)').join(' / ')}let rows=d.articles.filter(a=>!t||a.ticker===t);if(!rows.length){b.rows.append(mk('p','이 종목의 최신 뉴스 표본이 없습니다. 수집 상태를 확인해 주세요. 판단 보류.'));return}for(const a of rows.slice(0,b.limit||12)){const item=mk('article',undefined,'sb36-news-row'),heading=mk('b',a.headline||'기사 제목 미공개 · '+a.domain);item.append(heading,mk('p',a.ticker+' · '+a.language+' | 발행 '+fmt(a.published_at)+' | 관측 '+fmt(a.seen_at)+' | 첫 경량 수집 '+fmt(a.collected_at)+' | '+(a.collection_origin||'GDELT')));const s=a.sentiment||{};item.append(mk('p',s.status==='scored'?'제목 감성: '+s.label+' ('+Number(s.score).toFixed(3)+') · 종목 관련성 및 핵심 이슈 미검증, 판단 보류':'감성 및 핵심 이슈 판단 보류'));try{const u=new URL(a.url);if(['https:','http:'].includes(u.protocol)){let l=link(u.href,'원문 보기');l.target='_blank';l.rel='noopener noreferrer';item.append(l)}}catch(e){}b.rows.append(item)}}
 async function refreshNews(){if(fetching)return;fetching=true;for(const b of boxes){b.button.disabled=true;b.status.textContent='공개 뉴스 JSON 재조회 중…'}try{const r=await fetch(raw,{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();if(d.schema!=='signalboard-news-fast-v1'||!Array.isArray(d.articles)||!Number.isFinite(Date.parse(d.attempted_at)))throw Error('schema');if(newsData&&Date.parse(d.attempted_at)<Date.parse(newsData.attempted_at))throw Error('older snapshot');newsData=d;for(const b of boxes)renderNews(b)}catch(e){for(const b of boxes){renderNews(b);b.status.textContent='재조회 실패 · '+b.status.textContent}}finally{fetching=false;for(const b of boxes)b.button.disabled=false}}
 function newsBox(ticker,limit){const box=mk('section',undefined,'panel sb36-fast-news'),h=mk('h2','최신 뉴스 관측'),status=mk('p','뉴스 데이터 로딩 중…'),button=mk('button','공개 뉴스 JSON 다시 읽기'),rows=mk('div');status.setAttribute('role','status');button.type='button';button.onclick=refreshNews;box.append(h,status,button,mk('p','5분 예약 목표 · 제공처 갱신 및 스케줄 지연 가능. 발행 시각과 관측 시각을 구분하며 일봉 AI 예측 점수와 별개입니다.'),rows);boxes.push({ticker,limit,button,status,rows});return box}
 if(path==='index.html'||path==='news.html'){const box=newsBox(null,path==='index.html'?5:20);const h=$('h1',main);if(h)h.after(box);else main.prepend(box);if(path==='index.html'){let l=mk('p');l.append(link('marketwide.html','종목별 위험 신호 및 데이터 상태 확인'));box.append(l);riskHome(box)}}
@@ -153,6 +303,12 @@ def apply(out):
     print('Existing stock and news pages enhanced; no research JSON changed')
 
 def test():
+    now=dt.datetime(2026,12,31,3,51,tzinfo=dt.timezone.utc)
+    assert safe_batch_time(now.replace(hour=4,minute=0),now)==now.replace(minute=45)
+    try:safe_batch_time(now+dt.timedelta(hours=1),now);raise AssertionError('future accepted')
+    except ValueError:pass
+    xml=b'<rss><channel><item><title>NVIDIA announces update</title><link>https://example.org/a?utm_source=rss</link><pubDate>Thu, 31 Dec 2026 03:45:00 GMT</pubDate></item><item><title>NVIDIA future article</title><link>https://example.org/b</link><pubDate>Thu, 31 Dec 2026 04:45:00 GMT</pubDate></item></channel></rss>'
+    parsed=list(parse_rss(xml,'English',now));assert len(parsed)==1 and parsed[0][0]['url']=='https://example.org/a' and parsed[0][2]=='2026-12-31T03:45:00+00:00'
     live={'attempted_at':'2026-12-31T00:00:00+00:00','feeds':[{'ticker':'NVDA','language':'English','status':'ok','articles':[{'id':'a','language':'English','url':'https://example.com/a','domain':'example.com','seen_at':'2026-12-31T00:00:00+00:00'}]}]}
     scores={'articles':[],'models':{}}
     first=build_snapshot(live,scores,{})
