@@ -493,6 +493,118 @@ def build_snapshot(live, scores, previous, sources=None, metadata=None):
         coverage[ticker]={'observed':len(rows),'eligible':len(permitted),'scored':len(scored),'abstained':len(rows)-len(scored),'labeled':0,'accuracy':None,'evaluation_status':'awaiting_independent_labels'}
     return {'schema':SCHEMA,'source':'GDELT GKG 2.1 metadata + licensed official releases and open newswire','sources':sources or [],'policy':{'version':'rights-v1','naver_search_api':'excluded','unverified_publisher_rss':'disabled','gdelt':'metadata only; https://www.gdeltproject.org/','daily_legacy':'historical research unchanged'},'attempted_at':attempt,'last_success_at':attempt if complete else previous.get('last_success_at'),'status':'ok' if complete else 'stale' if articles else 'unavailable','feeds':feeds,'articles':articles,'sentiment_coverage':coverage,'new_observations':sum((x['ticker'],x['language'],x['id']) not in old for x in articles),'new_scored':sum(v['new_scored'] for v in scores['models'].values()),'scope':'GDELT index only; AI title inference only from allowlisted first-party releases and newswire. Only KOGL ministry headlines are stored for attribution; no article bodies. Prior research artifacts unchanged.'}
 
+# Sprint 39: frozen, original synthetic finance scenarios; never mix with live sentiment.
+BENCHMARK_VERSION='s39-controlled-v1'
+BENCHMARK_ROWS={
+ 'English':{
+ 'positive':[
+ 'The chipmaker raised its annual profit outlook after unexpectedly strong orders.',
+ 'Operating margins widened as production costs fell while sales remained stable.',
+ 'The software firm renewed its largest customer contract for three additional years.',
+ 'The lender reported fewer loan defaults and a stronger capital buffer.',
+ 'The manufacturer returned to profitability following two quarters of losses.',
+ 'The retailer exceeded its revenue target and reduced excess inventory.',
+ 'Free cash flow improved more than management had forecast.',
+ 'The company secured financing at a materially lower interest rate.',
+ 'The logistics group resolved the disruption earlier than expected without significant losses.',
+ 'Although sales were flat, the business beat earnings expectations through efficiency gains.' ],
+ 'neutral':[
+ 'The company will announce quarterly results on the second Tuesday of next month.',
+ 'The board scheduled the annual shareholder meeting for June.',
+ 'The investor presentation contains the same financial figures disclosed last quarter.',
+ 'The company published an updated list of its regional offices.',
+ 'The finance director will present at an industry conference.',
+ 'The exchange confirmed the effective date of the previously announced ticker change.',
+ 'The company reported that the audit committee met on Thursday.',
+ 'Management did not provide a forecast for the next fiscal year.',
+ 'The bond has a maturity of five years and pays interest twice annually.',
+ 'The report defines operating income and specifies the accounting period.' ],
+ 'negative':[
+ 'The chipmaker cut its annual revenue forecast after orders were cancelled.',
+ 'Operating margins contracted because input costs rose faster than selling prices.',
+ 'The software company lost a major customer and lowered guidance.',
+ 'The lender increased its loan loss provisions following a rise in defaults.',
+ 'The manufacturer posted a larger net loss than analysts expected.',
+ 'The retailer recorded a substantial inventory write-down.',
+ 'Free cash flow turned negative as overdue customer payments accumulated.',
+ 'The company was unable to refinance debt due next month.',
+ 'A factory outage disrupted shipments and led to unrecoverable costs.',
+ 'Despite higher sales, profit fell sharply and the dividend was suspended.' ]},
+ 'Korean':{
+ 'positive':[
+ '반도체 업체가 예상보다 늘어난 수주를 반영해 연간 이익 전망을 상향했다.',
+ '판매량이 유지된 가운데 원재료비 절감으로 영업이익률이 개선됐다.',
+ '소프트웨어 업체가 핵심 고객과 장기 공급 계약을 갱신했다.',
+ '은행의 연체율이 낮아지고 자본 적정성이 높아졌다.',
+ '제조사는 두 분기 연속 적자 이후 영업 흑자로 전환했다.',
+ '유통업체가 매출 목표를 초과 달성하고 재고 부담을 낮췄다.',
+ '잉여현금흐름이 회사의 기존 예상치를 크게 웃돌았다.',
+ '기업이 기존보다 낮은 금리로 차입금 차환에 성공했다.',
+ '물류 차질이 예상보다 일찍 해소돼 추가 손실을 피했다.',
+ '매출은 정체됐지만 비용 효율화로 시장의 이익 기대치를 넘어섰다.' ],
+ 'neutral':[
+ '회사는 다음 달 둘째 주 화요일에 분기 실적을 발표할 예정이다.',
+ '이사회가 정기 주주총회 일정을 6월로 정했다.',
+ '투자자 설명자료에는 지난 분기에 공개된 수치가 동일하게 기재됐다.',
+ '기업이 국내외 사무소의 최신 주소 목록을 공개했다.',
+ '재무 담당 임원이 업계 컨퍼런스에 참석할 예정이다.',
+ '거래소는 이미 발표된 종목명 변경의 적용일을 안내했다.',
+ '회사는 감사위원회가 목요일에 개최됐다고 밝혔다.',
+ '경영진은 다음 회계연도의 실적 전망을 제시하지 않았다.',
+ '해당 채권은 만기 5년이며 이자를 반기마다 지급한다.',
+ '보고서는 영업이익의 정의와 회계 대상 기간을 명시했다.' ],
+ 'negative':[
+ '반도체 업체가 주문 취소 증가로 연간 매출 전망을 하향했다.',
+ '원재료 가격 상승을 판매 가격에 반영하지 못해 영업이익률이 악화됐다.',
+ '소프트웨어 기업이 핵심 고객을 잃고 실적 가이던스를 낮췄다.',
+ '은행이 부실채권 증가로 대손충당금을 추가 적립했다.',
+ '제조사의 순손실이 시장 예상보다 큰 폭으로 확대됐다.',
+ '유통업체가 판매 부진으로 대규모 재고 평가손실을 반영했다.',
+ '매출채권 회수가 지연되며 잉여현금흐름이 적자로 돌아섰다.',
+ '기업이 다음 달 만기인 차입금을 차환하지 못했다.',
+ '공장 가동 중단으로 출하 일정이 지연되고 추가 비용이 발생했다.',
+ '외형은 성장했으나 순이익이 급감하고 배당 지급이 중단됐다.' ]}}
+
+def bench_metrics(truth,predicted):
+    labels=list(sn.LABELS)
+    if not truth or len(truth)!=len(predicted) or any(x not in labels for x in truth+predicted):raise ValueError('invalid benchmark labels')
+    cm=[[sum(a==x and b==y for a,b in zip(truth,predicted)) for y in labels] for x in labels]
+    rows={}
+    for i,label in enumerate(labels):
+        tp=cm[i][i]; support=sum(cm[i]); guesses=sum(r[i] for r in cm)
+        p=tp/guesses if guesses else 0.;r=tp/support if support else 0.;f=2*p*r/(p+r) if p+r else 0.
+        rows[label]={'precision':p,'recall':r,'f1':f,'support':support}
+    return {'n':len(truth),'accuracy':sum(cm[i][i] for i in range(3))/len(truth),'macro_precision':sum(v['precision'] for v in rows.values())/3,'macro_recall':sum(v['recall'] for v in rows.values())/3,'macro_f1':sum(v['f1'] for v in rows.values())/3,'labels':labels,'confusion_matrix':cm,'per_class':rows}
+
+# Synthetic exact-entity relevance tests, intentionally including aliases and ambiguous tokens.
+REL_CASES=[('NVDA','NVIDIA announces a new graphics product',True),('NVDA','A processor vendor unveiled a new product',False),('AAPL','Apple Inc reports quarterly revenue',True),('AAPL','Apple harvest expected to rise',False),('AAPL','애플 신제품 출시 일정 발표',True),('MSFT','Microsoft revises its forecast',True),('MSFT','A software company revises its forecast',False),('AMD','Advanced Micro Devices announces earnings',True),('AMD','AMD is a common retinal disorder',False),('005930','삼성전자 반도체 생산 계획 발표',True),('005930','삼성물산 건설 계약 발표',False),('000660','SK하이닉스 설비 투자 발표',True),('000660','SK텔레콤 신규 서비스 공개',False),('AMZN','Amazon.com reports financial results',True),('AMZN','The Amazon river flooded',False),('GOOGL','Google announces cloud expansion',True),('GOOGL','A search engine launches a feature',False),('SPX','S&P 500 closes higher',True),('SPX','Nasdaq Composite closes higher',False),('IXIC','나스닥 종합 지수 상승',True)]
+
+def sentiment_benchmark(previous,now,runner=sn.infer):
+    import hashlib
+    digest=hashlib.sha256(json.dumps([BENCHMARK_ROWS,REL_CASES],ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+    old=previous.get('sentiment_benchmark',{})
+    if old.get('version')==BENCHMARK_VERSION and old.get('dataset_sha256')==digest:
+        if all(old.get('models',{}).get(l,{}).get('status')=='ok' for l in sn.MODELS):return old
+        try:
+            if now-dt.datetime.fromisoformat(old['attempted_at'])<dt.timedelta(hours=24):return old
+        except (ValueError,KeyError,TypeError):pass
+    states={}
+    for lang,groups in BENCHMARK_ROWS.items():
+        pairs=[(label,text) for label,texts in groups.items() for text in texts];truth=[l for l,_ in pairs];texts=[t for _,t in pairs]
+        state={'model':sn.MODELS[lang],'status':'unavailable','sample_count':len(truth),'metrics':None,'neutral_baseline':bench_metrics(truth,['neutral']*len(truth))}
+        try:
+            preds=runner(lang,texts)
+            if len(preds)!=len(truth) or any(p.get('status')!='scored' or p.get('model')!=sn.MODELS[lang] for p in preds):raise ValueError('unverified inference')
+            y=[p['label'] for p in preds]; revisions=sorted({p.get('revision','unreported') for p in preds})
+            state.update(status='ok',metrics=bench_metrics(truth,y),revisions=revisions,errors=[{'text':t,'expected':a,'predicted':b,'confidence':p['confidence']} for t,a,b,p in zip(texts,truth,y,preds) if a!=b])
+        except Exception as exc:state['error']=type(exc).__name__
+        states[lang]=state
+    rel=[]
+    for ticker,title,expected in REL_CASES:
+        pred=bool(re.search(FAST_TERMS[ticker],title,re.I));rel.append({'ticker':ticker,'text':title,'expected':expected,'predicted':pred})
+    tp=sum(x['expected'] and x['predicted'] for x in rel);tn=sum(not x['expected'] and not x['predicted'] for x in rel);fp=sum(not x['expected'] and x['predicted'] for x in rel);fn=sum(x['expected'] and not x['predicted'] for x in rel)
+    return {'version':BENCHMARK_VERSION,'dataset_sha256':digest,'attempted_at':sn.bulk.iso(now),'dataset_kind':'original AI-authored, pre-labeled fictional scenarios; no human adjudication; not actual news','models':states,'relevance':{'n':len(rel),'accuracy':(tp+tn)/len(rel),'tp':tp,'tn':tn,'fp':fp,'fn':fn,'cases':rel},'real_news':{'labeled':0,'accuracy':None,'status':'awaiting_independent_human_labels'}}
+
 def fast(out):
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
     prior=load(out/'live.json'); scoreprior=load(out/'sentiment.json'); previous=load(out/'news-live.json')
@@ -521,6 +633,7 @@ def fast(out):
     # observed_count/scored_count describe active observations; cache rows are separate metadata.
     scores['cache_count']=len(scores['articles'])
     snap=build_snapshot(live,scores,previous,sources,metadata)
+    snap['sentiment_benchmark']=sentiment_benchmark(previous,dt.datetime.fromisoformat(live['attempted_at']))
     for name,data in [('live.json',live),('sentiment.json',scores),('news-live.json',snap)]:sn.write_json(out/name,data)
     print(json.dumps({k:v for k,v in snap.items() if k!='articles'},ensure_ascii=False))
 
@@ -544,11 +657,12 @@ function panelMatch(e,t){let h=e.querySelector('h2')?.textContent||'';if(t==='�
 async function draw(){const n=++serial,v=sel.value;for(const b of tabs.children)b.setAttribute('aria-pressed',String(b.textContent===active));status.textContent='선택: '+(sel.selectedOptions[0]?.textContent||v)+' · 일봉 연구 결과 (최신 뉴스와 구분)';extra.replaceChildren();extra.hidden=true;news.hidden=active!=='최신 뉴스'&&active!=='감성·이슈';for(const sec of document.querySelectorAll('section[data-ticker]')){sec.hidden=sec.dataset.ticker!==v;for(const ch of sec.children)ch.hidden=!panelMatch(ch,active)}const local=[...document.querySelectorAll('section[data-ticker]')].find(e=>e.dataset.ticker===v);if(active==='최신 뉴스'){boxes.filter(b=>b.ticker).forEach(renderNews);return}if(active==='감성·이슈')boxes.filter(b=>b.ticker).forEach(renderNews);if(active==='재무제표'){extra.hidden=false;extra.append(mk('h2','재무제표 · 검증된 기존 공시'));if(!companies[v]){extra.append(mk('p','해당 자산의 재무제표 데이터 없음. 판단 보류.'));return}try{financial=financial||await page('fundamentals32.html');if(n!==serial)return;let table=financial.querySelector('table'),row=[...(table?.rows||[])].find(r=>r.cells[0]?.textContent.trim()===companies[v]);if(!row)throw Error('no filing');let t=mk('table');t.append(table.rows[0].cloneNode(true),row.cloneNode(true));extra.append(t,link('fundamentals32.html','재무 데이터 출처 · 상세 보기'))}catch(e){if(n===serial)extra.append(mk('p','재무 자료 미확인 · 판단 보류'))}return}if(active==='SHAP 근거'){extra.hidden=false;extra.append(mk('h2','SHAP 예측 근거'));try{const d=await platform();if(n!==serial)return;const a=d.assets.find(x=>x.ticker===v),local=a?.shap_local;if(local&&a.prediction&&local.date===a.prediction.date&&Array.isArray(local.factors)){extra.append(mk('p','실제 발행 예측 기준일 '+local.date+' · 발행 '+fmt(a.prediction.issued_at)+' · '+a.prediction.model));let t=mk('table'),head=mk('tr');for(const x of ['피처','값','SHAP (logit)'])head.append(mk('th',x));t.append(head);for(const f of local.factors){let row=mk('tr');for(const x of [f.feature,Number.isFinite(f.value)?f.value.toFixed(3):'—',Number.isFinite(f.shap)?f.shap.toFixed(3):'—'])row.append(mk('td',x));t.append(row)}extra.append(t,mk('p','모델 raw logit의 기여도이며 원인·투자 추천이 아닙니다.'))}else extra.append(mk('p','동일 종목·동일 발행일의 검증된 개별 SHAP 자료 부족 · 판단 보류'));extra.append(link('platform.html','원본 통합 리스크 및 검증 근거'));if(v==='NVDA')extra.append(mk('p'),link('explain.html','NVDA 과거 연구 및 SHAP 상세'))}catch(e){if(n===serial)extra.append(mk('p','SHAP 데이터 조회 실패 · 판단 보류'))}return}
 if(v==='NVDA'&&active!=='개요'){extra.hidden=false;frame({'감성·이슈':'news.html','AI 위험 예측':'risk.html','백테스트':'backtest.html'}[active],v+' '+active);return}if(['AAPL','MSFT','AMD'].includes(v)){try{multi=multi||await page('multi.html');if(n!==serial)return;let sec=[...multi.querySelectorAll('section[data-ticker]')].find(s=>s.dataset.ticker===v);if(!sec)throw Error('missing');extra.hidden=false;for(const ch of sec.children)if(panelMatch(ch,active)){let clone=ch.cloneNode(true);clone.hidden=false;for(const script of clone.querySelectorAll('script'))script.remove();extra.append(clone)}}catch(e){if(n===serial){extra.hidden=false;extra.append(mk('p','상세 데이터 재조회 실패 · 기존 링크 사용'),link('multi.html?ticker='+encodeURIComponent(v),'기존 종목 상세'))}}}else if(!local||![...local.children].some(ch=>!ch.hidden)){extra.hidden=false;extra.append(mk('p','해당 항목의 검증 결과 없음 · 판단 보류'))}}
 input.addEventListener('input',()=>{let q=input.value.trim().toLowerCase(),matches=originals.filter(x=>(x.text+' '+x.value+' '+(aliases[x.value]||'')).toLowerCase().includes(q));for(const x of originals)x.o.hidden=!matches.includes(x);if(matches.length&&!matches.some(x=>x.value===sel.value)){sel.value=matches[0].value;sel.dispatchEvent(new Event('change',{bubbles:true}))}if(!matches.length)status.textContent='검색 결과 없음 · 현재 선택 유지'});sel.addEventListener('change',()=>{history.replaceState(null,'','?ticker='+encodeURIComponent(sel.value));draw()});draw()}}
+if(path==='ablation.html'){const p=mk('section',undefined,'panel sb36-fast-news'),head=mk('h2','Sprint 39 · 금융 감성 모델 검증'),status=mk('p','평가 결과 조회 중…'),btn=mk('button','평가 결과 다시 읽기'),body=mk('div');p.append(head,mk('p','고정된 한국어·영어 가상 금융 예문(각 30개). AI 작성·사전 라벨링이며 실제 뉴스나 독립 인간 검수 표본이 아닙니다. 실제 뉴스 정확도는 검증 보류.'),status,btn,body);main.prepend(p);status.setAttribute('role','status');const pct=v=>Number.isFinite(v)?(v*100).toFixed(1)+'%':'—';const table=(headers,rows)=>{const t=mk('table'),h=mk('tr');for(const x of headers)h.append(mk('th',String(x)));t.append(h);for(const r of rows){const tr=mk('tr');for(const x of r)tr.append(mk('td',String(x)));t.append(tr)}return t};async function drawBench(){btn.disabled=true;status.textContent='평가 데이터 조회 중…';try{const r=await fetch(raw+'?refresh='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('HTTP');const d=await r.json(),b=d.sentiment_benchmark;if(!b||b.version!=='s39-controlled-v1'){status.textContent='평가 결과 아직 미발행';return}body.replaceChildren();status.textContent='평가 시각 '+fmt(b.attempted_at)+' · 실제 뉴스 독립 정답 '+b.real_news.labeled+'건 · 정확도 미확인';for(const [lang,m] of Object.entries(b.models)){body.append(mk('h3',lang+' · '+m.model));if(m.status!=='ok'||!m.metrics){body.append(mk('p','실제 모델 추론 실패 · '+(m.error||'원인 미확인')+' · 수치 표시 보류'));continue}const v=m.metrics;body.append(mk('p','표본 '+v.n+'개 · Accuracy '+pct(v.accuracy)+' · Macro F1 '+pct(v.macro_f1)+' · Macro Precision '+pct(v.macro_precision)+' · Macro Recall '+pct(v.macro_recall)+' · 중립 고정 baseline Accuracy '+pct(m.neutral_baseline.accuracy)),mk('p','모델 revision: '+m.revisions.join(', ')),mk('p','혼동행렬: 행=정답, 열=예측'),table(['정답 / 예측',...v.labels],v.confusion_matrix.map((r,i)=>[v.labels[i],...r])),table(['클래스','Precision','Recall','F1','표본'],Object.entries(v.per_class).map(([k,x])=>[k,pct(x.precision),pct(x.recall),pct(x.f1),x.support])));const det=mk('details');det.append(mk('summary','오분류 사례 ('+m.errors.length+'건)'));if(m.errors.length)det.append(table(['가상 예문','정답','예측','신뢰도'],m.errors.map(e=>[e.text,e.expected,e.predicted,pct(e.confidence)])));body.append(det)}const a=b.relevance;body.append(mk('h3','종목 관련성 규칙 검증 (가상 예문)'),mk('p','표본 '+a.n+' · Accuracy '+pct(a.accuracy)+' · TP '+a.tp+' · TN '+a.tn+' · FP '+a.fp+' · FN '+a.fn+' · 실제 뉴스 관련성 정확도는 아님'));const e=mk('details');e.append(mk('summary','관련성 오류 사례'),table(['종목','예문','정답','예측'],a.cases.filter(x=>x.expected!==x.predicted).map(x=>[x.ticker,x.text,x.expected,x.predicted])));body.append(e,mk('p','데이터 SHA-256: '+b.dataset_sha256));}catch(e){status.textContent='평가 데이터 조회 실패 · 기존 결과 유지';}finally{btn.disabled=false}}btn.onclick=drawBench;drawBench()}
 if(boxes.length){refreshNews();setInterval(()=>{if(!document.hidden)refreshNews()},900000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshNews()})}
 })();</script>'''
 STYLE='''<style id="sb36-followup-style">.sb36-fast-news{margin:18px 0;padding:18px;background:#fff;border:1px solid #dbe4ec;border-radius:8px}.sb36-news-row{padding:12px 0;border-bottom:1px solid #dbe4ec;overflow-wrap:anywhere}.sb36-news-row p{margin:4px 0;color:#526679;font-size:13px}.sb36-detail-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.sb36-detail-tabs button[aria-pressed="true"]{background:#176a89;color:white}.sb36-detail-tabs button{cursor:pointer;border:1px solid #dbe4ec;border-radius:6px;padding:8px 12px}.sb36-fast-news button{margin:8px 0}.sb36-fast-news[hidden],main section[hidden],main section[data-ticker]>[hidden]{display:none!important}input[type=search]{margin-right:8px;max-width:100%;padding:8px;border:1px solid #dbe4ec;border-radius:6px}</style>'''
 def apply(out):
-    for name in ('index.html','marketwide.html','news.html'):
+    for name in ('index.html','marketwide.html','news.html','ablation.html'):
         p=Path(out)/name;s=p.read_text(encoding='utf8')
         # Grant only the exact host needed for public news metadata; preserve all other CSP restrictions.
         s=s.replace("connect-src 'self';","connect-src 'self' https://raw.githubusercontent.com;")
@@ -572,6 +686,10 @@ def apply(out):
 
 def test():
     now=dt.datetime(2026,12,31,3,51,tzinfo=dt.timezone.utc)
+    assert all(len(v)==3 and all(len(x)==10 for x in v.values()) for v in BENCHMARK_ROWS.values())
+    m=bench_metrics(['positive','neutral','negative'],['positive','neutral','neutral']);assert m['confusion_matrix']==[[1,0,0],[0,1,0],[0,1,0]] and abs(m['accuracy']-2/3)<1e-8
+    assert bench_metrics(['positive','neutral','negative'],['neutral']*3)['macro_f1']==1/6
+    fake=sentiment_benchmark({},now,runner=lambda lang,texts: (_ for _ in ()).throw(RuntimeError('test')));assert fake['models']['English']['metrics'] is None and fake['real_news']['accuracy'] is None
     assert blocked_domain('n.news.naver.com') and blocked_domain('etoday.co.kr') and blocked_domain('koreatimes.co.kr')
     assert allowed_origin('official RSS: fed-press') and allowed_origin('official API: agency-open') and not allowed_origin('official RSS: etoday-market')
     sample={'slug':'nvidia-test','layer':'primary','headline':'NVIDIA announces update','published_at':'2026-12-31T03:45:00+00:00'}
