@@ -68,6 +68,7 @@ jobs:
         env:
           DECLARED_TRIGGER_SOURCE: ${{ inputs.trigger_source }}
           DATA_GO_KR_SERVICE_KEY: ${{ secrets.DATA_GO_KR_SERVICE_KEY }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
           HF_HUB_DISABLE_XET: '1'
           HF_HUB_DOWNLOAD_TIMEOUT: '60'
         run: |
