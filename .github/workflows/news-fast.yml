@@ -1,6 +1,12 @@
 name: SignalBoard lightweight news observations
 on:
   workflow_dispatch:
+    inputs:
+      trigger_source:
+        description: "Declared caller (independent scheduler log required for verification)"
+        type: choice
+        options: [manual, external_scheduler]
+        default: manual
   push:
     branches: [main]
     paths:
@@ -60,6 +66,7 @@ jobs:
           fi
       - name: Collect only incremental bounded news and classify new titles
         env:
+          DECLARED_TRIGGER_SOURCE: ${{ inputs.trigger_source }}
           DATA_GO_KR_SERVICE_KEY: ${{ secrets.DATA_GO_KR_SERVICE_KEY }}
           HF_HUB_DISABLE_XET: '1'
           HF_HUB_DOWNLOAD_TIMEOUT: '60'
@@ -76,11 +83,15 @@ jobs:
           prior=json.loads(old.read_text()) if old.exists() else {}
           event=os.environ['GITHUB_EVENT_NAME']
           last=prior.get('operation',{})
+          external=event=='workflow_dispatch' and os.environ.get('DECLARED_TRIGGER_SOURCE')=='external_scheduler'
+          origin='external_scheduler_declared' if external else event
           op={'event':event,'run_id':os.environ['GITHUB_RUN_ID'], 'last_scheduled_run_at':data['attempted_at'] if event=='schedule' else last.get('last_scheduled_run_at'), 'last_scheduled_ok_at':data['attempted_at'] if event=='schedule' and data['status']=='ok' else last.get('last_scheduled_ok_at')}
+          op.update(declared_origin=origin,last_external_dispatch_at=data['attempted_at'] if external else last.get('last_external_dispatch_at'),last_external_dispatch_ok_at=data['attempted_at'] if external and data['status']=='ok' else last.get('last_external_dispatch_ok_at'))
           data['operation']=op
           tmp=p.with_suffix('.tmp');tmp.write_text(json.dumps(data,ensure_ascii=False,allow_nan=False),encoding='utf8');tmp.replace(p)
           print('News operation:',json.dumps(op))
           lines=['## News collection health',f"- Trigger: {event}",f"- Attempted UTC: {data['attempted_at']}",f"- Last normal GDELT collection: {data.get('last_success_at') or 'unconfirmed'}",f"- Collection status: {data['status']}",f"- New observations / scored: {data['new_observations']} / {data['new_scored']}",f"- Last actual scheduled run: {op['last_scheduled_run_at'] or 'unconfirmed'}",f"- Last successful scheduled run: {op['last_scheduled_ok_at'] or 'unconfirmed'}"]
+          lines += [f'- Declared caller: {origin}',f"- Last declared external dispatch: {op['last_external_dispatch_at'] or 'unconfirmed'}",f"- Last declared external successful collection: {op['last_external_dispatch_ok_at'] or 'unconfirmed'}"]
           for lang in ('English','Korean'):
               fs=[f for f in data['feeds'] if f['language']==lang]
               lines.append(f"- GDELT {lang}: {sum(f['status']=='ok' for f in fs)}/{len(fs)} feeds OK")
