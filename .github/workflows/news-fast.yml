@@ -7,7 +7,7 @@ on:
       - 'sprint36_followup.py'
       - '.github/workflows/news-fast.yml'
   schedule:
-    - cron: '3,8,13,18,23,28,33,38,43,48,53,58 * * * *'
+    - cron: '2-57/5 * * * *'
   workflow_run:
     workflows: ['SignalBoard Sprint36 unified navigation and data reliability']
     types: [completed]
@@ -83,7 +83,7 @@ jobs:
           for lang in ('English','Korean'):
               fs=[f for f in data['feeds'] if f['language']==lang]
               lines.append(f"- GDELT {lang}: {sum(f['status']=='ok' for f in fs)}/{len(fs)} feeds OK")
-          for source in data.get('sources',[]):lines.append(f"- RSS {source['name']}: {source['status']} ({source.get('matched',0)} matched)")
+          for source in data.get('sources',[]):lines.append(f"- RSS {source['name']}: {source['status']} ({source.get('eligible',0)} eligible / {source.get('matched',0)} matched)")
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as output:output.write('\n'.join(lines)+'\n')
           PY
       - name: Publish only validated public metadata to isolated branch
