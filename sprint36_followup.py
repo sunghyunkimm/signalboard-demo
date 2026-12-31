@@ -214,6 +214,34 @@ def remember_releases(releases,prior,now,observed=True):
 
 MOFE_API='https://apis.data.go.kr/1053000/brief/list'
 MOFE_TERMS='https://www.data.go.kr/data/15162042/openapi.do'
+class MofeResponseError(ValueError):pass
+
+def decode_mofe(blob):
+    # The gateway can return XML errors even when JSON is requested. Never expose raw response text.
+    import xml.etree.ElementTree as ET
+    try:
+        data=json.loads(blob)
+    except (json.JSONDecodeError,UnicodeError):
+        if b'<!DOCTYPE' in blob.upper() or b'<!ENTITY' in blob.upper():raise MofeResponseError('unsafe_xml')
+        try:root=ET.fromstring(blob)
+        except ET.ParseError:raise MofeResponseError('non_json_non_xml_response') from None
+        for e in root.iter():e.tag=e.tag.rsplit('}',1)[-1]
+        reason=root.findtext('.//returnReasonCode')
+        if reason is not None:
+            code=reason.strip();raise MofeResponseError('gateway_'+code if re.fullmatch(r'[0-9]{1,4}',code) else 'gateway_error')
+        result_code=root.findtext('./resultCode') or root.findtext('.//resultCode')
+        if not result_code:raise MofeResponseError('unexpected_xml_schema')
+        items=[{k:node.findtext(k) for k in ('itemId','title','registDate')} for node in root.findall('.//items/item')[:50]]
+        data={'resultCode':result_code,'result':{'items':{'item':items}},'totalCnt':root.findtext('.//totalCnt')}
+    if not isinstance(data,dict):raise MofeResponseError('unexpected_json_schema')
+    reason=data.get('returnReasonCode')
+    if reason is not None:
+        code=str(reason);raise MofeResponseError('gateway_'+code if re.fullmatch(r'[0-9]{1,4}',code) else 'gateway_error')
+    code=str(data.get('resultCode','')).upper()
+    if code not in ('0','00','000','0000','200','SUCCESS'):
+        raise MofeResponseError('result_'+code if re.fullmatch(r'[0-9]{1,4}',code) else 'unrecognized_result_code')
+    return data
+
 def parse_mofe(data,now):
     # Swagger list_response: result.items.item is object or array. Do not publish body or invent a detail URL.
     if str(data.get('resultCode','')).upper() not in ('0','00','000','0000','200','SUCCESS'):
@@ -238,26 +266,28 @@ def parse_mofe(data,now):
 def fetch_mofe(started,previous):
     import os
     from urllib.request import Request,urlopen
-    from urllib.parse import urlencode
+    from urllib.parse import urlencode,unquote
     from urllib.error import HTTPError
     prior=next((s for s in previous.get('sources',[]) if s['name']=='mofe-api'),{})
     state={'name':'mofe-api','language':'Korean','url':MOFE_API,'terms_url':MOFE_TERMS,'license':'KOGL Type 1; 재정경제부 보도자료','status':'missing_credentials','matched':0,'eligible':0,'last_success_at':prior.get('last_success_at'),'recent_releases':remember_releases(prior.get('recent_releases',[]),prior.get('recent_releases',[]),started,observed=False)}
     key=os.environ.get('DATA_GO_KR_SERVICE_KEY','').strip()
     if not key:return state
+    if re.search(r'%[0-9A-Fa-f]{2}',key):key=unquote(key)
     if prior.get('retry_at') and dt.datetime.fromisoformat(prior['retry_at'])>started:
         state.update(status='backoff',retry_at=prior['retry_at']);return state
     state['status']='unavailable'
     today=started.astimezone(dt.timezone(dt.timedelta(hours=9))).date()
     query=urlencode({'serviceKey':key,'start_date':(today-dt.timedelta(days=1)).strftime('%Y%m%d'),'end_date':today.strftime('%Y%m%d'),'page_no':1,'page_unit':50,'result_type':'json'})
     try:
-        with urlopen(Request(MOFE_API+'?'+query,headers={'Accept':'application/json','User-Agent':'SignalBoard-capstone/1.0'}),timeout=12) as r:
+        with urlopen(Request(MOFE_API+'?'+query,headers={'Accept':'application/json, application/xml, text/xml','User-Agent':'SignalBoard-capstone/1.0'}),timeout=12) as r:
             blob=r.read(2000001)
             if len(blob)>2000000:raise ValueError('API size limit')
-        data=json.loads(blob); releases=parse_mofe(data,started)
+        data=decode_mofe(blob); releases=parse_mofe(data,started)
         state.update(status='ok',last_success_at=sn.bulk.iso(started),eligible=len(releases),recent_releases=remember_releases(releases,prior.get('recent_releases',[]),started),total_available=data.get('totalCnt'))
     except HTTPError as exc:
         state['error']='HTTP '+str(exc.code)
         if exc.code in (401,403,429):state['retry_at']=sn.bulk.iso(started+dt.timedelta(hours=1))
+    except MofeResponseError as exc:state['error']=str(exc)  # only fixed labels or numeric gateway codes
     except Exception as exc:state['error']=type(exc).__name__  # never log request URL or credentials
     return state
 
@@ -465,6 +495,11 @@ def test():
     parsed_kr=list(parse_rss(kr,'Korean',now,'motir-press'));assert len(parsed_kr)==1 and parsed_kr[0][2]=='2026-12-31' and source_domain('motir-press',parsed_kr[0][0]['domain'])
     mock={'resultCode':'00','result':{'items':{'item':{'itemId':'123','registDate':'20261231','title':'재정 정책 발표','contents':'excluded'}}}}
     assert parse_mofe(mock,now)==[{'id':'123','headline':'재정 정책 발표','published_date':'2026-12-31','url':None}]
+    assert decode_mofe(json.dumps(mock).encode())==mock
+    xml_mofe=b'<response><resultCode>00</resultCode><result><items><item><itemId>123</itemId><title>Policy</title><registDate>20261231</registDate></item></items></result></response>'
+    assert parse_mofe(decode_mofe(xml_mofe),now)[0]['id']=='123'
+    try:decode_mofe(b'<OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse>');raise AssertionError('gateway error accepted')
+    except MofeResponseError as exc:assert str(exc)=='gateway_30'
     assert title_key('삼성전자 · 실적')==title_key('삼성전자 실적')
     assert len(unique_source_items([parsed_kr[0],parsed_kr[0]]))==1
     assert date_in_window('2026-12-31',now) and not date_in_window('2026-12-29',now) and not date_in_window('2027-01-01',now)
