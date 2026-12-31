@@ -226,6 +226,19 @@ def mofe_diagnostic(blob):
     if b'<HTML' in sample or b'<!DOCTYPE HTML' in sample:return 'html_response'
     return 'non_json_non_xml_response'
 
+def normalize_mofe(blob,encoding='',charset=''):
+    # Bounded decompression and strict character decoding; never publish raw body.
+    if blob.startswith(b'\x1f\x8b') or encoding=='gzip':
+        import gzip,io
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(blob)) as f:blob=f.read(2000001)
+        except (OSError,EOFError):raise MofeResponseError('invalid_gzip') from None
+    if len(blob)>2000000:raise MofeResponseError('response_size_limit')
+    if charset in ('euc-kr','cp949','ks_c_5601-1987'):
+        try:blob=blob.decode('cp949').encode('utf-8')
+        except UnicodeError:raise MofeResponseError('invalid_korean_encoding') from None
+    return blob
+
 def decode_mofe(blob):
     # The gateway can return XML errors even when JSON is requested. Never expose raw response text.
     import xml.etree.ElementTree as ET
@@ -292,9 +305,10 @@ def fetch_mofe(started,previous):
         with urlopen(Request(MOFE_API+'?'+query,headers={'Accept':'application/json, application/xml, text/xml','User-Agent':'SignalBoard-capstone/1.0'}),timeout=12) as r:
             blob=r.read(2000001)
             mime=r.headers.get_content_type()
-            state.update(http_status=r.status,response_format=mime if mime in ('application/json','application/xml','text/xml','text/html','text/plain','application/octet-stream') else 'other',response_bytes=len(blob))
+            enc=r.headers.get('Content-Encoding','').lower().strip(); charset=(r.headers.get_content_charset() or '').lower()
+            state.update(http_status=r.status,response_format=mime if mime in ('application/json','application/xml','text/xml','text/html','text/plain','application/octet-stream') else 'other',response_bytes=len(blob),content_encoding=enc if enc in ('gzip','deflate','br','identity') else 'none_or_other',charset=charset if charset in ('utf-8','utf8','euc-kr','cp949','ks_c_5601-1987','utf-16') else 'none_or_other',gzip_signature=blob.startswith(b'\x1f\x8b'))
             if len(blob)>2000000:raise ValueError('API size limit')
-        data=decode_mofe(blob); releases=parse_mofe(data,started)
+        data=decode_mofe(normalize_mofe(blob,enc,charset)); releases=parse_mofe(data,started)
         state.update(status='ok',last_success_at=sn.bulk.iso(started),eligible=len(releases),recent_releases=remember_releases(releases,prior.get('recent_releases',[]),started),total_available=data.get('totalCnt'))
     except HTTPError as exc:
         state['error']='HTTP '+str(exc.code)
@@ -518,6 +532,9 @@ def test():
     mock={'resultCode':'00','result':{'items':{'item':{'itemId':'123','registDate':'20261231','title':'재정 정책 발표','contents':'excluded'}}}}
     assert parse_mofe(mock,now)==[{'id':'123','headline':'재정 정책 발표','published_date':'2026-12-31','url':None}]
     assert decode_mofe(json.dumps(mock).encode())==mock
+    import gzip
+    assert decode_mofe(normalize_mofe(gzip.compress(json.dumps(mock).encode())))==mock
+    assert decode_mofe(normalize_mofe(json.dumps(mock,ensure_ascii=False).encode('cp949'),charset='euc-kr'))==mock
     xml_mofe=b'<response><resultCode>00</resultCode><result><items><item><itemId>123</itemId><title>Policy</title><registDate>20261231</registDate></item></items></result></response>'
     assert parse_mofe(decode_mofe(xml_mofe),now)[0]['id']=='123'
     try:decode_mofe(b'<OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse>');raise AssertionError('gateway error accepted')
