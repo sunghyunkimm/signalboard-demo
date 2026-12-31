@@ -782,6 +782,107 @@ def archive_summary41(archive,cohort):
         rs=[r for r in available if ticker in r['tickers']];counts[ticker]={'candidate_records':len(rs),'candidate_days':len({r['published_at'] for r in rs}),'training_ready':False}
     return {'archive_records':len(rows),'languages':{l:sum(r['language']==l for r in rows) for l in sn.MODELS},'evaluation_holdout_records':len(rows)-len(available),'candidate_records':len(available),'ticker_candidates':counts,'earliest':min((r['published_at'] for r in rows),default=None),'latest':max((r['published_at'] for r in rows),default=None),'evaluation_historical':sum(r.get('sampling')=='retrospective' for r in cohort['samples']),'evaluation_prospective':sum(r.get('sampling')!='retrospective' for r in cohort['samples'])}
 
+# Sprint 42: separate historical filing metadata from news labels and model observations.
+FILING_US={**SEC_COMPANIES,'AMZN':'0001018724','GOOGL':'0001652044','TSLA':'0001318605'}
+FILING_KR=('005930','000660','035420','035720')
+FILING_LIMIT=10000
+FILING_FORMS={'10-K','10-Q','8-K','10-K/A','10-Q/A','8-K/A'}
+def filing_date42(value,now):
+    try:
+        day=dt.date.fromisoformat(value);return day.isoformat() if dt.date(2022,1,1)<=day<=now.date() else None
+    except (ValueError,TypeError):return None
+
+def filing_record42(ticker,form,day,ident,url,source,now):
+    return {'id':source+':'+ident,'ticker':ticker,'form':form,'filed':day,'eligible_not_before':(dt.date.fromisoformat(day)+dt.timedelta(days=1)).isoformat(),'url':url,'source':source,'observed_at':sn.bulk.iso(now),'amendment':form.endswith('/A') or '정정' in form,'training_ready':False}
+
+def parse_sec_index42(blob,now):
+    mapping={str(int(cik)):ticker for ticker,cik in FILING_US.items()};rows=[]
+    for line in blob.decode('latin-1').splitlines():
+        pieces=line.split('|')
+        if len(pieces)!=5:continue
+        cik,_,form,day,path=pieces; ticker=mapping.get(cik);day=filing_date42(day,now)
+        if not ticker or form not in FILING_FORMS or not day:continue
+        m=re.fullmatch(r'edgar/data/(\d+)/(\d{10}-\d{2}-\d{6})\.txt',path)
+        if not m or m.group(1)!=cik:continue
+        rows.append(filing_record42(ticker,form,day,m.group(2),'https://www.sec.gov/Archives/'+path,'SEC',now))
+    return rows
+
+def parse_dart42(payload,ticker,corp,now):
+    rows=[]
+    for r in payload.get('list',[]):
+        if r.get('corp_code')!=corp or r.get('stock_code')!=ticker:continue
+        ident=r.get('rcept_no','');raw=r.get('rcept_dt','');form=r.get('report_nm','')
+        if not re.fullmatch(r'\d{14}',ident) or not re.fullmatch(r'\d{8}',raw) or not any(x in form for x in ('사업보고서','반기보고서','분기보고서')):continue
+        day=filing_date42(raw[:4]+'-'+raw[4:6]+'-'+raw[6:],now)
+        if day:rows.append(filing_record42(ticker,form[:100],day,ident,'https://dart.fss.or.kr/dsaf001/main.do?rcpNo='+ident,'OpenDART',now))
+    return rows
+
+def filing_collect42(previous,now):
+    from urllib.request import Request,urlopen
+    from urllib.error import HTTPError
+    from urllib.parse import urlencode,urlsplit
+    import os,io,zipfile,xml.etree.ElementTree as ET
+    old=previous.get('filing_progress',{});states=dict(old.get('sources',{}));records={r['id']:r for r in old.get('rows',[]) if isinstance(r,dict) and 'id' in r}
+    def read(url,host,limit):
+        with urlopen(Request(url,headers={'User-Agent':'SignalBoard academic research (https://github.com/sunghyunkimm/signalboard-demo)','Accept':'*/*'}),timeout=20) as r:
+            if urlsplit(r.geturl()).hostname!=host:raise ValueError('redirect')
+            b=r.read(limit+1)
+        if len(b)>limit:raise ValueError('size limit')
+        return b
+    def remember(rows):
+        for r in rows:
+            if r['id'] not in records and len(records)<FILING_LIMIT:records[r['id']]=r
+    quarters=[(y,q) for y in range(2026,2021,-1) for q in (4,3,2,1) if (y,q)<=(now.year,(now.month-1)//3+1)]
+    for name in ('sec-quarterly','opendart-periodic'):
+        prior=states.get(name,{});cursor=int(prior.get('cursor',0));s={**prior,'cursor':cursor}
+        try:
+            if prior.get('next_at') and now<dt.datetime.fromisoformat(prior['next_at']):continue
+        except (ValueError,TypeError):pass
+        s.update(status='unavailable',attempted_at=sn.bulk.iso(now),next_at=sn.bulk.iso(now+dt.timedelta(hours=6)),eligible=0);s.pop('error',None)
+        try:
+            if name=='sec-quarterly':
+                # Official bulk quarterly index, not individual article scraping. Pause on access denial.
+                if cursor>=len(quarters):s.update(status='complete');states[name]=s;continue
+                y,q=quarters[cursor];url=f'https://www.sec.gov/Archives/edgar/full-index/{y}/QTR{q}/master.idx';s['period']=f'{y} Q{q}'
+                blob=read(url,'www.sec.gov',35_000_000)
+                if b'CIK|Company Name|Form Type|Date Filed|Filename' not in blob:raise ValueError('unexpected index')
+                rows=parse_sec_index42(blob,now)
+            else:
+                key=os.environ.get('DART_API_KEY','').strip()
+                if not key:s.update(status='key_required',next_at=sn.bulk.iso(now+dt.timedelta(hours=1)));states[name]=s;continue
+                def dart(api,limit=4_000_000,**params):
+                    return read('https://opendart.fss.or.kr/api/'+api+'?'+urlencode(dict(crtfc_key=key,**params)),'opendart.fss.or.kr',limit)
+                codes=dict(s.get('codes',{}))
+                if not codes:
+                    with zipfile.ZipFile(io.BytesIO(dart('corpCode.xml',20_000_000))) as z:
+                        n=next(a for a in z.infolist() if a.filename.upper().endswith('.XML'))
+                        if n.file_size>35_000_000:raise ValueError('corp code size')
+                        root=ET.fromstring(z.read(n));codes={r.findtext('stock_code'):r.findtext('corp_code') for r in root.findall('list') if r.findtext('stock_code') in FILING_KR and re.fullmatch(r'\d{8}',r.findtext('corp_code') or '')}
+                    s['codes']=codes
+                tasks=[(t,y) for y in range(min(now.year,2026),2021,-1) for t in FILING_KR]
+                if cursor>=len(tasks):s.update(status='complete');states[name]=s;continue
+                ticker,y=tasks[cursor];s['period']=f'{ticker} {y}'
+                if ticker not in codes:raise ValueError('corp code missing')
+                rows=[];page=1
+                while page<=5:
+                    d=json.loads(dart('list.json',corp_code=codes[ticker],bgn_de=f'{y}0101',end_de=min(f'{y}1231',now.date().strftime('%Y%m%d')),pblntf_ty='A',page_no=page,page_count=100))
+                    if d.get('status')=='013':break
+                    if d.get('status')!='000':s['error']='DART '+str(d.get('status'))[:3];raise ValueError('DART status')
+                    rows.extend(parse_dart42(d,ticker,codes[ticker],now))
+                    if page>=int(d.get('total_page',1)):break
+                    page+=1
+                if page>5:raise ValueError('page bound')
+            remember(rows);s.update(status='ok',cursor=cursor+1,eligible=len(rows),last_success_at=sn.bulk.iso(now))
+        except HTTPError as exc:
+            s['error']='HTTP '+str(exc.code)
+            if exc.code in (403,429):s['next_at']=sn.bulk.iso(now+dt.timedelta(hours=24))
+        except Exception as exc:s.setdefault('error',type(exc).__name__)
+        states[name]=s
+    rows=list(records.values());counts={}
+    for t in (*FILING_US,*FILING_KR):
+        rs=[r for r in rows if r['ticker']==t];counts[t]={'records':len(rs),'days':len({r['filed'] for r in rs}),'periodic':sum(r['form'] in ('10-K','10-Q') or (r['source']=='OpenDART' and not r['amendment']) for r in rs),'amendments':sum(r['amendment'] for r in rs),'earliest':min((r['filed'] for r in rs),default=None),'latest':max((r['filed'] for r in rs),default=None),'training_ready':False}
+    return {'version':'s42-filings-v1','attempted_at':sn.bulk.iso(now),'sources':states,'rows':rows,'summary':{'records':len(rows),'by_ticker':counts,'aligned_verified':0,'training_ready':0},'scope':'Retrospective filing metadata only; 8-K is not necessarily an earnings release; earliest permissible calendar day strictly after filing; actual price session join and numeric earnings verification pending.'}
+
 def fast(out):
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
     prior=load(out/'live.json'); scoreprior=load(out/'sentiment.json'); previous=load(out/'news-live.json')
@@ -822,6 +923,8 @@ def fast(out):
     cohort=review_cohort(previous,review_candidates+candidates,dt.datetime.fromisoformat(live['attempted_at']))
     archived['summary']=archive_summary41(archived,cohort)
     snap['archive_progress']=archived
+    snap['filing_progress']=filing_collect42(previous,dt.datetime.fromisoformat(live['attempted_at']))
+    print('Sprint42 filings:',json.dumps({k:v for k,v in snap['filing_progress'].items() if k!='rows'},ensure_ascii=False))
     print('Sprint41 archive:',json.dumps({'summary':archived['summary'],'sources':archived['sources']},ensure_ascii=False))
     label_doc=load(Path(__file__).with_name('sprint40-labels.json'))
     cohort['results']=review_results(cohort,label_doc)
@@ -829,7 +932,7 @@ def fast(out):
     snap['real_news_evaluation']=cohort
     print('Sprint40 review counts:',json.dumps(cohort['results'],ensure_ascii=False))
     for name,data in [('live.json',live),('sentiment.json',scores),('news-live.json',snap)]:sn.write_json(out/name,data)
-    print(json.dumps({k:v for k,v in snap.items() if k not in ('articles','real_news_evaluation','archive_progress')},ensure_ascii=False))
+    print(json.dumps({k:v for k,v in snap.items() if k not in ('articles','real_news_evaluation','archive_progress','filing_progress')},ensure_ascii=False))
 
 JS=r'''<script id="sb36-followup-script">(()=>{'use strict';
 const $=(s,r=document)=>r.querySelector(s),mk=(tag,text,cls)=>{let x=document.createElement(tag);if(text!==undefined)x.textContent=text;if(cls)x.className=cls;return x},path=location.pathname.split('/').pop()||'index.html',main=$('main');if(!main)return;
@@ -854,6 +957,7 @@ input.addEventListener('input',()=>{let q=input.value.trim().toLowerCase(),match
 if(path==='ablation.html'){const p=mk('section',undefined,'panel sb36-fast-news'),head=mk('h2','Sprint 39 · 금융 감성 모델 검증'),status=mk('p','평가 결과 조회 중…'),btn=mk('button','평가 결과 다시 읽기'),body=mk('div');p.append(head,mk('p','고정된 한국어·영어 가상 금융 예문(각 30개). AI 작성·사전 라벨링이며 실제 뉴스나 독립 인간 검수 표본이 아닙니다. 실제 뉴스 정확도는 검증 보류.'),status,btn,body);main.prepend(p);status.setAttribute('role','status');const pct=v=>Number.isFinite(v)?(v*100).toFixed(1)+'%':'—';const table=(headers,rows)=>{const t=mk('table'),h=mk('tr');for(const x of headers)h.append(mk('th',String(x)));t.append(h);for(const r of rows){const tr=mk('tr');for(const x of r)tr.append(mk('td',String(x)));t.append(tr)}return t};async function drawBench(){btn.disabled=true;status.textContent='평가 데이터 조회 중…';try{const r=await fetch(raw+'?refresh='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('HTTP');const d=await r.json(),b=d.sentiment_benchmark;if(!b||b.version!=='s39-controlled-v1'){status.textContent='평가 결과 아직 미발행';return}body.replaceChildren();status.textContent='평가 시각 '+fmt(b.attempted_at)+' · 실제 뉴스 독립 정답 '+b.real_news.labeled+'건 · 정확도 미확인';for(const [lang,m] of Object.entries(b.models)){body.append(mk('h3',lang+' · '+m.model));if(m.status!=='ok'||!m.metrics){body.append(mk('p','실제 모델 추론 실패 · '+(m.error||'원인 미확인')+' · 수치 표시 보류'));continue}const v=m.metrics;body.append(mk('p','표본 '+v.n+'개 · Accuracy '+pct(v.accuracy)+' · Macro F1 '+pct(v.macro_f1)+' · Macro Precision '+pct(v.macro_precision)+' · Macro Recall '+pct(v.macro_recall)+' · 중립 고정 baseline Accuracy '+pct(m.neutral_baseline.accuracy)),mk('p','모델 revision: '+m.revisions.join(', ')),mk('p','혼동행렬: 행=정답, 열=예측'),table(['정답 / 예측',...v.labels],v.confusion_matrix.map((r,i)=>[v.labels[i],...r])),table(['클래스','Precision','Recall','F1','표본'],Object.entries(v.per_class).map(([k,x])=>[k,pct(x.precision),pct(x.recall),pct(x.f1),x.support])));const det=mk('details');det.append(mk('summary','오분류 사례 ('+m.errors.length+'건)'));if(m.errors.length)det.append(table(['가상 예문','정답','예측','신뢰도'],m.errors.map(e=>[e.text,e.expected,e.predicted,pct(e.confidence)])));body.append(det)}const a=b.relevance;body.append(mk('h3','종목 관련성 규칙 검증 (가상 예문)'),mk('p','표본 '+a.n+' · Accuracy '+pct(a.accuracy)+' · TP '+a.tp+' · TN '+a.tn+' · FP '+a.fp+' · FN '+a.fn+' · 실제 뉴스 관련성 정확도는 아님'));const e=mk('details');e.append(mk('summary','관련성 오류 사례'),table(['종목','예문','정답','예측'],a.cases.filter(x=>x.expected!==x.predicted).map(x=>[x.ticker,x.text,x.expected,x.predicted])));body.append(e,mk('p','데이터 SHA-256: '+b.dataset_sha256));}catch(e){status.textContent='평가 데이터 조회 실패 · 기존 결과 유지';}finally{btn.disabled=false}}btn.onclick=drawBench;drawBench()}
 if(path==='ablation.html'){const p=mk('section',undefined,'panel sb36-fast-news'),state=mk('p','실제 뉴스 평가 표본 조회 중…'),body=mk('div'),reload=mk('button','실제 뉴스 평가 다시 읽기');state.setAttribute('role','status');p.append(mk('h2','Sprint 40 · 실제 뉴스 독립 평가'),mk('p','공식 보도자료·허용 뉴스와이어 제목을 수집 시점에 고정합니다. 과거 아카이브와 신규 관측 표본이 함께 포함될 수 있습니다. 250건씩 목표이며 전체 금융뉴스 대표 표본은 아닙니다. 사람 2명이 모델 답을 보지 않고 원문 제목만 평가합니다.'),state,reload,body);main.prepend(p);const pct=v=>Number.isFinite(v)?(100*v).toFixed(1)+'%':'—';async function realDraw(){reload.disabled=true;try{const res=await fetch(raw+'?review='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!res.ok)throw Error('HTTP');const d=(await res.json()).real_news_evaluation;if(!d||d.version!=='s40-prospective-v1'){state.textContent='실제 뉴스 표본 아직 미발행';return}state.textContent='갱신 '+fmt(d.attempted_at)+' · 모델 정확도는 독립 정답 최소 30건 및 3개 클래스 확보 후 표시';body.replaceChildren();for(const [lang,r] of Object.entries(d.results)){body.append(mk('h3',lang==='English'?'영문 뉴스':'국문 뉴스'),mk('p','표본 '+r.collected+' / '+d.target_per_language+' · 실제 추론 '+r.inferred+' · 독립 평가 쌍 '+r.paired+' · 일치 '+r.agreed+' · 불일치 '+r.disagreed+' · 평가 가능 '+r.evaluation_n),mk('p','평가자 일치율 '+pct(r.agreement)+' · FinBERT Accuracy '+pct(r.metrics?.accuracy)+' · Macro F1 '+pct(r.metrics?.macro_f1)+' · 중립 기준 F1 '+pct(r.neutral_baseline?.macro_f1)+' · 어휘 기준 F1 '+pct(r.lexicon_baseline?.macro_f1)),mk('p','신뢰도 '+pct(d.confidence_threshold)+' 이상 예측의 평가 범위 '+pct(r.selective_coverage)+' · 선택적 정확도 '+pct(r.selective_metrics?.accuracy)));const counts=new Map();for(const x of d.samples.filter(x=>x.language===lang))counts.set(x.source,(counts.get(x.source)||0)+1);body.append(mk('p','출처별 표본: '+([...counts].map(([k,v])=>k+' '+v).join(' · ')||'미확보')))}const det=mk('details');det.append(mk('summary','블라인드 평가용 원문 목록 ('+d.samples.length+'건)'));const ol=mk('ol');for(const x of d.samples){const li=mk('li');if(/^https:\/\//.test(x.url))li.append(link(x.url,x.language+' · '+x.source+' · '+x.published_at));li.append(mk('small',' · ID '+x.id.slice(0,12)));ol.append(li)}det.append(ol);body.append(det,mk('p','라벨 기준: 원문 제목의 금융적 긍정 / 중립 / 부정. 금융 효과가 불명확하거나 제목 변경·접근 불가이면 skip. 각각 별도 작성하고 모델 결과는 보지 않습니다. 템플릿의 ID는 삭제하지 마세요. 두 평가 파일을 나중에 병합·검증할 수 있습니다.'));const exportBtn=mk('button','블라인드 라벨 템플릿 내려받기');exportBtn.onclick=()=>{const template={version:d.version,reviewer:'',independent_human_review:false,labels:Object.fromEntries(d.samples.map(x=>[x.id,'skip'])),references:d.samples.map(({id,language,source,url,published_at,title_sha256})=>({id,language,source,url,published_at,title_sha256}))};const a=mk('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(template,null,2)],{type:'application/json'}));a.download='signalboard-s40-blind-review.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};body.append(exportBtn,mk('p','실제 뉴스 라벨이 없으면 정확도를 생성하지 않습니다. Sprint 39 가상 예문과 기존 일봉 모델의 연구 기록은 별도 유지됩니다.'));}catch(e){state.textContent='실제 뉴스 평가 조회 실패 · 마지막 화면 유지'}finally{reload.disabled=false}}reload.onclick=realDraw;realDraw()}
 if(path==='ablation.html'){const p=mk('section',undefined,'panel sb36-fast-news'),s=mk('p','아카이브 진척 조회 중…'),body=mk('div'),b=mk('button','데이터 확보 현황 다시 읽기');s.setAttribute('role','status');p.append(mk('h2','Sprint 41 · 데이터 확보 현황'),mk('p','공식 과거 보도자료를 제한된 주기로 조회합니다. 평가 표본과 학습 후보는 분리하며, 과거 아카이브를 당시 실제 수집된 뉴스나 확정 학습 표본으로 간주하지 않습니다.'),s,b,body);main.prepend(p);async function drawArchive(){b.disabled=true;try{const r=await fetch(raw+'?archive='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('HTTP');const a=(await r.json()).archive_progress;if(!a||a.version!=='s41-archive-v1'){s.textContent='아카이브 데이터 미발행';return}const v=a.summary;s.textContent='최근 확인 '+fmt(a.attempted_at)+' · 6시간 간격 제한 수집, 제공처 오류 시 대기';body.replaceChildren(mk('p','과거 자료 '+v.archive_records+' / '+a.limit+'건 · 국문 '+v.languages.Korean+' · 영문 '+v.languages.English+' · 발행일 '+(v.earliest||'—')+' ~ '+(v.latest||'—')),mk('p','평가용으로 분리된 아카이브 '+v.evaluation_holdout_records+'건 · 기타 후보 '+v.candidate_records+'건. 전체 평가 표본 중 과거 '+v.evaluation_historical+' · 향후 관측 '+v.evaluation_prospective+'건.'),mk('p','표본은 보도자료 중심이며 전체 금융뉴스 대표성 없음. 발행일만 있는 자료는 시각을 복원하지 않으며, 기존 모델 학습에 자동 투입하지 않음.'));for(const [name,x] of Object.entries(a.sources)){const q=mk('p',name+' · '+x.status+' · 최근 확인 '+x.eligible+'건 · 마지막 성공 '+fmt(x.last_success_at)+' · 다음 허용 '+fmt(x.next_at)+(x.error?' · '+x.error:''));if(x.url)q.append(' · ',link(x.url,'출처'));body.append(q)}const t=mk('table'),h=mk('tr');for(const name of ['종목','기존 공통 학습 표본 / 100','추가 과거 후보 건수','후보 날짜수'])h.append(mk('th',name));t.append(h);const existing={};for(const sec of main.querySelectorAll('section[data-ticker],section[id],div[id]')){const key=sec.dataset.ticker||sec.id;if(!Object.hasOwn(v.ticker_candidates,key))continue;const m=sec.textContent.match(/공통 학습 표본\s*(\d+)\s*\/\s*100/);if(m)existing[key]=m[1]};for(const [ticker,x] of Object.entries(v.ticker_candidates)){let tr=mk('tr');for(const val of [ticker,existing[ticker]===undefined?'—':existing[ticker]+' / 100',x.candidate_records,x.candidate_days])tr.append(mk('td',String(val)));t.append(tr)}const details=mk('details');details.append(mk('summary','20개 종목 학습 데이터 부족 현황'),t);body.append(details,mk('p','후보 날짜는 가격·거시·시점 정합성 확인 전이므로 기존 공통 표본 수에 합산하지 않습니다.'));}catch(e){s.textContent='아카이브 조회 실패 · 기존 화면 유지'}finally{b.disabled=false}}b.onclick=drawArchive;drawArchive()}
+if(path==='ablation.html'){const p=mk('section',undefined,'panel sb36-fast-news'),stat=mk('p','공시 확보 현황 읽는 중…'),body=mk('div'),b=mk('button','공시 현황 다시 읽기');stat.setAttribute('role','status');p.append(mk('h2','Sprint 42 · 기업 공시 확보'),mk('p','공시 메타데이터와 평가 뉴스는 별도 누적합니다. 공시일 당일은 사용하지 않으며 실제 거래일·실적 수치 검증 전에는 학습에 넣지 않습니다.'),stat,b,body);main.prepend(p);async function drawFiling(){b.disabled=true;try{const r=await fetch(raw+'?filing='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('HTTP');const f=(await r.json()).filing_progress;if(!f||f.version!=='s42-filings-v1'){stat.textContent='공시 데이터 미발행';return}stat.textContent='확인 '+fmt(f.attempted_at)+' · 누적 '+f.summary.records+'건 · 거래일 결합 검증 '+f.summary.aligned_verified+'건 · 학습 승인 '+f.summary.training_ready+'건';body.replaceChildren();for(const [key,v] of Object.entries(f.sources)){body.append(mk('p',key+' · '+({ok:'정상',key_required:'인증키 필요',unavailable:'수집 실패',complete:'범위 완료'}[v.status]||v.status)+' · '+(v.period||'—')+' · '+(v.error||'')+' · 다음 확인 '+fmt(v.next_at)))}const table=mk('table'),head=mk('tr');for(const x of ['종목','공시','정기공시','정정','발행일 범위'])head.append(mk('th',x));table.append(head);for(const [t,v] of Object.entries(f.summary.by_ticker)){let tr=mk('tr');for(const x of [t,v.records,v.periodic,v.amendments,(v.earliest||'—')+' ~ '+(v.latest||'—')])tr.append(mk('td',String(x)));table.append(tr)}let scroll=mk('div');scroll.style.overflowX='auto';scroll.append(table);body.append(scroll);for(const v of f.rows.slice().sort((a,b)=>b.filed.localeCompare(a.filed)).slice(0,6)){let row=mk('p'),a=mk('a',v.ticker+' · '+v.form+' · '+v.filed);if(v.url.startsWith('https://www.sec.gov/Archives/')||v.url.startsWith('https://dart.fss.or.kr/dsaf001/')){a.href=v.url;a.target='_blank';a.rel='noopener noreferrer'}row.append(a);body.append(row)}}catch(e){stat.textContent='공시 현황 조회 실패 · 마지막 정상 화면 유지'}finally{b.disabled=false}}b.addEventListener('click',drawFiling);drawFiling();setInterval(()=>{if(!document.hidden)drawFiling()},900000)}
 if(boxes.length){refreshNews();setInterval(()=>{if(!document.hidden)refreshNews()},900000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshNews()})}
 })();</script>'''
 STYLE='''<style id="sb36-followup-style">.sb36-fast-news{margin:18px 0;padding:18px;background:#fff;border:1px solid #dbe4ec;border-radius:8px}.sb36-news-row{padding:12px 0;border-bottom:1px solid #dbe4ec;overflow-wrap:anywhere}.sb36-news-row p{margin:4px 0;color:#526679;font-size:13px}.sb36-detail-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.sb36-detail-tabs button[aria-pressed="true"]{background:#176a89;color:white}.sb36-detail-tabs button{cursor:pointer;border:1px solid #dbe4ec;border-radius:6px;padding:8px 12px}.sb36-fast-news button{margin:8px 0}.sb36-fast-news[hidden],main section[hidden],main section[data-ticker]>[hidden]{display:none!important}input[type=search]{margin-right:8px;max-width:100%;padding:8px;border:1px solid #dbe4ec;border-radius:6px}</style>'''
@@ -882,6 +986,9 @@ def apply(out):
 
 def test():
     now=dt.datetime(2026,12,31,3,51,tzinfo=dt.timezone.utc)
+    fixture42=b'CIK|Company Name|Form Type|Date Filed|Filename\n1045810|NVIDIA|10-Q|2025-11-20|edgar/data/1045810/0001045810-25-000001.txt\n1045810|NVIDIA|10-Q|2025-11-20|edgar/data/999/0001045810-25-000001.txt'
+    f42=parse_sec_index42(fixture42,now);assert len(f42)==1 and f42[0]['eligible_not_before']=='2025-11-21' and not f42[0]['training_ready']
+    d42=parse_dart42({'list':[{'corp_code':'00126380','stock_code':'005930','rcept_no':'20250301000001','rcept_dt':'20250301','report_nm':'사업보고서 (2024.12)'}]},'005930','00126380',now);assert len(d42)==1 and d42[0]['eligible_not_before']=='2025-03-02'
     assert all(len(v)==3 and all(len(x)==10 for x in v.values()) for v in BENCHMARK_ROWS.values())
     m=bench_metrics(['positive','neutral','negative'],['positive','neutral','neutral']);assert m['confusion_matrix']==[[1,0,0],[0,1,0],[0,1,0]] and abs(m['accuracy']-2/3)<1e-8
     assert bench_metrics(['positive','neutral','negative'],['neutral']*3)['macro_f1']==1/6
