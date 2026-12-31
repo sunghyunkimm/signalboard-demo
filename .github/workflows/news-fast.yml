@@ -13,7 +13,7 @@ on:
       - 'sprint36_followup.py'
       - '.github/workflows/news-fast.yml'
   schedule:
-    - cron: '2-57/5 * * * *'
+    - cron: '7,22,37,52 * * * *'
   workflow_run:
     workflows: ['SignalBoard Sprint36 unified navigation and data reliability']
     types: [completed]
@@ -86,7 +86,7 @@ jobs:
           external=event=='workflow_dispatch' and os.environ.get('DECLARED_TRIGGER_SOURCE')=='external_scheduler'
           origin='external_scheduler_declared' if external else event
           op={'event':event,'run_id':os.environ['GITHUB_RUN_ID'], 'last_scheduled_run_at':data['attempted_at'] if event=='schedule' else last.get('last_scheduled_run_at'), 'last_scheduled_ok_at':data['attempted_at'] if event=='schedule' and data['status']=='ok' else last.get('last_scheduled_ok_at')}
-          op.update(declared_origin=origin,last_external_dispatch_at=data['attempted_at'] if external else last.get('last_external_dispatch_at'),last_external_dispatch_ok_at=data['attempted_at'] if external and data['status']=='ok' else last.get('last_external_dispatch_ok_at'))
+          op.update(collection_interval_minutes=15,external_scheduler_enabled=False,declared_origin=origin,last_external_dispatch_at=data['attempted_at'] if external else last.get('last_external_dispatch_at'),last_external_dispatch_ok_at=data['attempted_at'] if external and data['status']=='ok' else last.get('last_external_dispatch_ok_at'))
           data['operation']=op
           tmp=p.with_suffix('.tmp');tmp.write_text(json.dumps(data,ensure_ascii=False,allow_nan=False),encoding='utf8');tmp.replace(p)
           print('News operation:',json.dumps(op))
