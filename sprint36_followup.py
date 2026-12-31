@@ -371,7 +371,7 @@ def fetch_sec_filings(started,previous):
     else:state['last_success_at']=sn.bulk.iso(started)
     return state
 
-def add_rss(live,titles,previous):
+def add_rss(live,titles,previous,review_candidates=None):
     from concurrent.futures import ThreadPoolExecutor
     from urllib.request import Request,urlopen
     from urllib.error import HTTPError
@@ -424,7 +424,8 @@ def add_rss(live,titles,previous):
     with ThreadPoolExecutor(max_workers=4) as pool:
         for state,items in pool.map(fetch,RSS_SOURCES):
             for row,title,published in items:
-                matched=[t for t,pattern in FAST_TERMS.items() if re.search(pattern,title,re.I)]
+                if review_candidates is not None:review_candidates.append((state['name'],row,title,published))
+                matched=[t for t in FAST_TERMS if relevance_v2(t,title)]
                 if not matched:continue
                 key=(row['language'],row['id']); prev=old.get(key,{})
                 row['seen_at']=prev.get('seen_at') or live['attempted_at']
@@ -605,6 +606,77 @@ def sentiment_benchmark(previous,now,runner=sn.infer):
     tp=sum(x['expected'] and x['predicted'] for x in rel);tn=sum(not x['expected'] and not x['predicted'] for x in rel);fp=sum(not x['expected'] and x['predicted'] for x in rel);fn=sum(x['expected'] and not x['predicted'] for x in rel)
     return {'version':BENCHMARK_VERSION,'dataset_sha256':digest,'attempted_at':sn.bulk.iso(now),'dataset_kind':'original AI-authored, pre-labeled fictional scenarios; no human adjudication; not actual news','models':states,'relevance':{'n':len(rel),'accuracy':(tp+tn)/len(rel),'tp':tp,'tn':tn,'fp':fp,'fn':fn,'cases':rel},'real_news':{'labeled':0,'accuracy':None,'status':'awaiting_independent_human_labels'}}
 
+# Sprint 40: prospective, rights-filtered evaluation cohort. No publisher text persisted.
+REVIEW_VERSION='s40-prospective-v1'
+REVIEW_TARGET=250
+REVIEW_THRESHOLD=.80
+
+def relevance_v2(ticker,title):
+    if not re.search(FAST_TERMS[ticker],title,re.I):return False
+    # AMD alone is ambiguous outside corporate/market context; full company name is sufficient.
+    if ticker=='AMD' and not re.search(r'advanced micro devices|에이엠디',title,re.I):
+        return bool(re.search(r'\b(?:shares?|stock|earnings|revenue|chip(?:s|maker)?|semiconductor|processor|gpu|nasdaq|forecast)\b|반도체|주가|실적|매출|칩',title,re.I)) and not bool(re.search(r'retina|retinal|macular|ophthalm|황반|망막',title,re.I))
+    return True
+
+def lexicon_review(lang,title):
+    # Frozen minimal lexical comparator; not a trained language model.
+    pos,neg=(r'\b(?:rise[sn]?|rose|growth|gain[s]?|improve[sd]?|record high|profit[s]?|expansion)\b',r'\b(?:fall[s]?|fell|loss(?:es)?|decline[sd]?|default[s]?|recession|layoffs?|downgrade[sd]?)\b') if lang=='English' else (r'증가|상승|개선|흑자|성장|확대',r'감소|하락|악화|적자|침체|부도|감원')
+    a,b=len(re.findall(pos,title,re.I)),len(re.findall(neg,title,re.I))
+    return 'positive' if a>b else 'negative' if b>a else 'neutral'
+
+def review_cohort(previous,candidates,now,runner=sn.infer):
+    import hashlib
+    from urllib.parse import urlsplit
+    old=previous.get('real_news_evaluation',{})
+    rows=list(old.get('samples',[])) if old.get('version')==REVIEW_VERSION else []
+    seen={x['id'] for x in rows}; headlines={(x['language'],x['title_sha256']) for x in rows}; pending={l:[] for l in sn.MODELS}
+    counts={l:sum(x['language']==l for x in rows) for l in sn.MODELS}
+    # Select prospectively from the already permitted RSS stream, not by model output.
+    for name,row,title,published in sorted(candidates,key=lambda v:(str(v[3]),v[0],v[1]['id'])):
+        lang=row['language'];url=row['url'];host=urlsplit(url).hostname or ''
+        if lang not in pending or name not in SOURCE_RIGHTS or not source_domain(name,host) or urlsplit(url).scheme!='https' or not date_in_window(published,now):continue
+        if lang=='Korean' and len(sn.HANGUL.findall(title))<3:continue
+        if lang=='English' and sn.HANGUL.search(title):continue
+        digest=hashlib.sha256(title_key(title).encode()).hexdigest(); ident=hashlib.sha256((lang+'|'+url).encode()).hexdigest()
+        if ident in seen or (lang,digest) in headlines or counts[lang]>=REVIEW_TARGET or len(pending[lang])>=20:continue
+        seen.add(ident);headlines.add((lang,digest));counts[lang]+=1
+        rec={'id':ident,'language':lang,'source':name,'url':url,'published_at':published,'collected_at':sn.bulk.iso(now),'title_sha256':digest,'license':SOURCE_RIGHTS[name][1],'terms_url':SOURCE_RIGHTS[name][2],'lexical':lexicon_review(lang,title),'prediction':None,'status':'unavailable'}
+        rows.append(rec);pending[lang].append((rec,title))
+    for lang,batch in pending.items():
+        if not batch:continue
+        try:
+            results=runner(lang,[title for _,title in batch])
+            if len(results)!=len(batch):raise ValueError('wrong result count')
+            for (rec,_),p in zip(batch,results):
+                if p.get('status')=='scored' and p.get('model')==sn.MODELS[lang] and p.get('label') in sn.LABELS and math.isfinite(p.get('confidence',float('nan'))) and 0<=p['confidence']<=1:
+                    rec.update(status='scored',prediction={k:p.get(k) for k in ('model','revision','label','confidence')})
+        except Exception:pass # no scores synthesized; failures stay visible and cannot count as predictions
+    return {'version':REVIEW_VERSION,'attempted_at':sn.bulk.iso(now),'target_per_language':REVIEW_TARGET,'confidence_threshold':REVIEW_THRESHOLD,'scope':'prospective allowlisted official release and open newswire titles, not representative of all financial news; no article bodies or titles retained','samples':rows}
+
+def review_results(cohort,document):
+    # Labels must come from two separately submitted human reviews of original titles, not AI.
+    reviewers=document.get('reviewers',[]) if isinstance(document,dict) and document.get('version')==REVIEW_VERSION else []
+    valid=len(reviewers)==2 and all(isinstance(r,dict) and isinstance(r.get('reviewer'),str) and r['reviewer'].strip() and r.get('independent_human_review') is True and isinstance(r.get('labels'),dict) for r in reviewers)
+    valid=valid and reviewers[0]['reviewer'].strip()!=reviewers[1]['reviewer'].strip() if valid else False
+    states={}
+    for lang in sn.MODELS:
+        rows=[r for r in cohort['samples'] if r['language']==lang]; paired=[]; agreed=[]
+        for r in rows:
+            if not valid:continue
+            a,b=(u['labels'].get(r['id']) for u in reviewers)
+            if a in sn.LABELS and b in sn.LABELS:
+                paired.append((a,b))
+                if a==b:agreed.append((r,a))
+        scored=[(r,a) for r,a in agreed if r['status']=='scored' and r.get('prediction')]
+        high=[(r,a) for r,a in scored if r['prediction']['confidence']>=REVIEW_THRESHOLD]
+        truth=[a for _,a in scored];preds=[r['prediction']['label'] for r,_ in scored]
+        state={'collected':len(rows),'inferred':sum(r['status']=='scored' for r in rows),'paired':len(paired),'agreed':len(agreed),'disagreed':len(paired)-len(agreed),'agreement':len(agreed)/len(paired) if paired else None,'evaluation_n':len(scored),'metrics':None,'neutral_baseline':None,'lexicon_baseline':None,'selective_metrics':None,'selective_coverage':len(high)/len(scored) if scored else None,'status':'awaiting_independent_human_labels' if not valid else 'insufficient_labeled_classes'}
+        if len(truth)>=30 and set(truth)==set(sn.LABELS):
+            state.update(status='ok',metrics=bench_metrics(truth,preds),neutral_baseline=bench_metrics(truth,['neutral']*len(truth)),lexicon_baseline=bench_metrics(truth,[r['lexical'] for r,_ in scored]))
+            if high:state['selective_metrics']=bench_metrics([a for _,a in high],[r['prediction']['label'] for r,_ in high])
+        states[lang]=state
+    return states
+
 def fast(out):
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
     prior=load(out/'live.json'); scoreprior=load(out/'sentiment.json'); previous=load(out/'news-live.json')
@@ -614,7 +686,8 @@ def fast(out):
     if prior.get('fast_version')!=FAST_VERSION or any(x.get('status')=='unavailable' for x in scoreprior.get('models',{}).values()):
         prior.pop('scope_id',None)  # bounded retry for titles that could not be scored
     live,titles=collect_fast(prior)
-    live,sources,metadata=add_rss(live,titles,previous)
+    review_candidates=[]
+    live,sources,metadata=add_rss(live,titles,previous,review_candidates)
     sources.append(fetch_mofe(dt.datetime.fromisoformat(live['attempted_at']),previous))
     sources.append(fetch_sec_filings(dt.datetime.fromisoformat(live['attempted_at']),previous))
     live['fast_version']=FAST_VERSION
@@ -634,8 +707,18 @@ def fast(out):
     scores['cache_count']=len(scores['articles'])
     snap=build_snapshot(live,scores,previous,sources,metadata)
     snap['sentiment_benchmark']=sentiment_benchmark(previous,dt.datetime.fromisoformat(live['attempted_at']))
+    # Reuse attributed ministry headline metadata already published by the collector, if RSS is unchanged.
+    for source in sources:
+        if source['name']!='motir-press':continue
+        for item in source.get('recent_releases',[]):
+            if item.get('url') and item.get('headline'):
+                review_candidates.append(('motir-press',{'id':item['url'],'language':'Korean','url':item['url']},item['headline'],item.get('published_date')))
+    cohort=review_cohort(previous,review_candidates,dt.datetime.fromisoformat(live['attempted_at']))
+    cohort['results']=review_results(cohort,load(Path(__file__).with_name('sprint40-labels.json')))
+    snap['real_news_evaluation']=cohort
+    print('Sprint40 review counts:',json.dumps(cohort['results'],ensure_ascii=False))
     for name,data in [('live.json',live),('sentiment.json',scores),('news-live.json',snap)]:sn.write_json(out/name,data)
-    print(json.dumps({k:v for k,v in snap.items() if k!='articles'},ensure_ascii=False))
+    print(json.dumps({k:v for k,v in snap.items() if k not in ('articles','real_news_evaluation')},ensure_ascii=False))
 
 JS=r'''<script id="sb36-followup-script">(()=>{'use strict';
 const $=(s,r=document)=>r.querySelector(s),mk=(tag,text,cls)=>{let x=document.createElement(tag);if(text!==undefined)x.textContent=text;if(cls)x.className=cls;return x},path=location.pathname.split('/').pop()||'index.html',main=$('main');if(!main)return;
@@ -658,6 +741,7 @@ async function draw(){const n=++serial,v=sel.value;for(const b of tabs.children)
 if(v==='NVDA'&&active!=='개요'){extra.hidden=false;frame({'감성·이슈':'news.html','AI 위험 예측':'risk.html','백테스트':'backtest.html'}[active],v+' '+active);return}if(['AAPL','MSFT','AMD'].includes(v)){try{multi=multi||await page('multi.html');if(n!==serial)return;let sec=[...multi.querySelectorAll('section[data-ticker]')].find(s=>s.dataset.ticker===v);if(!sec)throw Error('missing');extra.hidden=false;for(const ch of sec.children)if(panelMatch(ch,active)){let clone=ch.cloneNode(true);clone.hidden=false;for(const script of clone.querySelectorAll('script'))script.remove();extra.append(clone)}}catch(e){if(n===serial){extra.hidden=false;extra.append(mk('p','상세 데이터 재조회 실패 · 기존 링크 사용'),link('multi.html?ticker='+encodeURIComponent(v),'기존 종목 상세'))}}}else if(!local||![...local.children].some(ch=>!ch.hidden)){extra.hidden=false;extra.append(mk('p','해당 항목의 검증 결과 없음 · 판단 보류'))}}
 input.addEventListener('input',()=>{let q=input.value.trim().toLowerCase(),matches=originals.filter(x=>(x.text+' '+x.value+' '+(aliases[x.value]||'')).toLowerCase().includes(q));for(const x of originals)x.o.hidden=!matches.includes(x);if(matches.length&&!matches.some(x=>x.value===sel.value)){sel.value=matches[0].value;sel.dispatchEvent(new Event('change',{bubbles:true}))}if(!matches.length)status.textContent='검색 결과 없음 · 현재 선택 유지'});sel.addEventListener('change',()=>{history.replaceState(null,'','?ticker='+encodeURIComponent(sel.value));draw()});draw()}}
 if(path==='ablation.html'){const p=mk('section',undefined,'panel sb36-fast-news'),head=mk('h2','Sprint 39 · 금융 감성 모델 검증'),status=mk('p','평가 결과 조회 중…'),btn=mk('button','평가 결과 다시 읽기'),body=mk('div');p.append(head,mk('p','고정된 한국어·영어 가상 금융 예문(각 30개). AI 작성·사전 라벨링이며 실제 뉴스나 독립 인간 검수 표본이 아닙니다. 실제 뉴스 정확도는 검증 보류.'),status,btn,body);main.prepend(p);status.setAttribute('role','status');const pct=v=>Number.isFinite(v)?(v*100).toFixed(1)+'%':'—';const table=(headers,rows)=>{const t=mk('table'),h=mk('tr');for(const x of headers)h.append(mk('th',String(x)));t.append(h);for(const r of rows){const tr=mk('tr');for(const x of r)tr.append(mk('td',String(x)));t.append(tr)}return t};async function drawBench(){btn.disabled=true;status.textContent='평가 데이터 조회 중…';try{const r=await fetch(raw+'?refresh='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('HTTP');const d=await r.json(),b=d.sentiment_benchmark;if(!b||b.version!=='s39-controlled-v1'){status.textContent='평가 결과 아직 미발행';return}body.replaceChildren();status.textContent='평가 시각 '+fmt(b.attempted_at)+' · 실제 뉴스 독립 정답 '+b.real_news.labeled+'건 · 정확도 미확인';for(const [lang,m] of Object.entries(b.models)){body.append(mk('h3',lang+' · '+m.model));if(m.status!=='ok'||!m.metrics){body.append(mk('p','실제 모델 추론 실패 · '+(m.error||'원인 미확인')+' · 수치 표시 보류'));continue}const v=m.metrics;body.append(mk('p','표본 '+v.n+'개 · Accuracy '+pct(v.accuracy)+' · Macro F1 '+pct(v.macro_f1)+' · Macro Precision '+pct(v.macro_precision)+' · Macro Recall '+pct(v.macro_recall)+' · 중립 고정 baseline Accuracy '+pct(m.neutral_baseline.accuracy)),mk('p','모델 revision: '+m.revisions.join(', ')),mk('p','혼동행렬: 행=정답, 열=예측'),table(['정답 / 예측',...v.labels],v.confusion_matrix.map((r,i)=>[v.labels[i],...r])),table(['클래스','Precision','Recall','F1','표본'],Object.entries(v.per_class).map(([k,x])=>[k,pct(x.precision),pct(x.recall),pct(x.f1),x.support])));const det=mk('details');det.append(mk('summary','오분류 사례 ('+m.errors.length+'건)'));if(m.errors.length)det.append(table(['가상 예문','정답','예측','신뢰도'],m.errors.map(e=>[e.text,e.expected,e.predicted,pct(e.confidence)])));body.append(det)}const a=b.relevance;body.append(mk('h3','종목 관련성 규칙 검증 (가상 예문)'),mk('p','표본 '+a.n+' · Accuracy '+pct(a.accuracy)+' · TP '+a.tp+' · TN '+a.tn+' · FP '+a.fp+' · FN '+a.fn+' · 실제 뉴스 관련성 정확도는 아님'));const e=mk('details');e.append(mk('summary','관련성 오류 사례'),table(['종목','예문','정답','예측'],a.cases.filter(x=>x.expected!==x.predicted).map(x=>[x.ticker,x.text,x.expected,x.predicted])));body.append(e,mk('p','데이터 SHA-256: '+b.dataset_sha256));}catch(e){status.textContent='평가 데이터 조회 실패 · 기존 결과 유지';}finally{btn.disabled=false}}btn.onclick=drawBench;drawBench()}
+if(path==='ablation.html'){const p=mk('section',undefined,'panel sb36-fast-news'),state=mk('p','실제 뉴스 평가 표본 조회 중…'),body=mk('div'),reload=mk('button','실제 뉴스 평가 다시 읽기');state.setAttribute('role','status');p.append(mk('h2','Sprint 40 · 실제 뉴스 독립 평가'),mk('p','공식 보도자료·허용 뉴스와이어 제목을 수집 시점에 고정합니다. 250건씩 목표이며 전체 금융뉴스 대표 표본은 아닙니다. 사람 2명이 모델 답을 보지 않고 원문 제목만 평가합니다.'),state,reload,body);main.prepend(p);const pct=v=>Number.isFinite(v)?(100*v).toFixed(1)+'%':'—';async function realDraw(){reload.disabled=true;try{const res=await fetch(raw+'?review='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!res.ok)throw Error('HTTP');const d=(await res.json()).real_news_evaluation;if(!d||d.version!=='s40-prospective-v1'){state.textContent='실제 뉴스 표본 아직 미발행';return}state.textContent='갱신 '+fmt(d.attempted_at)+' · 모델 정확도는 독립 정답 최소 30건 및 3개 클래스 확보 후 표시';body.replaceChildren();for(const [lang,r] of Object.entries(d.results)){body.append(mk('h3',lang==='English'?'영문 뉴스':'국문 뉴스'),mk('p','표본 '+r.collected+' / '+d.target_per_language+' · 실제 추론 '+r.inferred+' · 독립 평가 쌍 '+r.paired+' · 일치 '+r.agreed+' · 불일치 '+r.disagreed+' · 평가 가능 '+r.evaluation_n),mk('p','평가자 일치율 '+pct(r.agreement)+' · FinBERT Accuracy '+pct(r.metrics?.accuracy)+' · Macro F1 '+pct(r.metrics?.macro_f1)+' · 중립 기준 F1 '+pct(r.neutral_baseline?.macro_f1)+' · 어휘 기준 F1 '+pct(r.lexicon_baseline?.macro_f1)),mk('p','신뢰도 '+pct(d.confidence_threshold)+' 이상 예측의 평가 범위 '+pct(r.selective_coverage)+' · 선택적 정확도 '+pct(r.selective_metrics?.accuracy)));const counts=new Map();for(const x of d.samples.filter(x=>x.language===lang))counts.set(x.source,(counts.get(x.source)||0)+1);body.append(mk('p','출처별 표본: '+([...counts].map(([k,v])=>k+' '+v).join(' · ')||'미확보')))}const det=mk('details');det.append(mk('summary','블라인드 평가용 원문 목록 ('+d.samples.length+'건)'));const ol=mk('ol');for(const x of d.samples){const li=mk('li');if(/^https:\/\//.test(x.url))li.append(link(x.url,x.language+' · '+x.source+' · '+x.published_at));li.append(mk('small',' · ID '+x.id.slice(0,12)));ol.append(li)}det.append(ol);body.append(det,mk('p','라벨 기준: 원문 제목의 금융적 긍정 / 중립 / 부정. 금융 효과가 불명확하거나 제목 변경·접근 불가이면 skip. 각각 별도 작성하고 모델 결과는 보지 않습니다. 템플릿의 ID는 삭제하지 마세요. 두 평가 파일을 나중에 병합·검증할 수 있습니다.'));const exportBtn=mk('button','블라인드 라벨 템플릿 내려받기');exportBtn.onclick=()=>{const template={version:d.version,reviewer:'',independent_human_review:false,labels:Object.fromEntries(d.samples.map(x=>[x.id,'skip'])),references:d.samples.map(({id,language,source,url,published_at,title_sha256})=>({id,language,source,url,published_at,title_sha256}))};const a=mk('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(template,null,2)],{type:'application/json'}));a.download='signalboard-s40-blind-review.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};body.append(exportBtn,mk('p','실제 뉴스 라벨이 없으면 정확도를 생성하지 않습니다. Sprint 39 가상 예문과 기존 일봉 모델의 연구 기록은 별도 유지됩니다.'));}catch(e){state.textContent='실제 뉴스 평가 조회 실패 · 마지막 화면 유지'}finally{reload.disabled=false}}reload.onclick=realDraw;realDraw()}
 if(boxes.length){refreshNews();setInterval(()=>{if(!document.hidden)refreshNews()},900000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshNews()})}
 })();</script>'''
 STYLE='''<style id="sb36-followup-style">.sb36-fast-news{margin:18px 0;padding:18px;background:#fff;border:1px solid #dbe4ec;border-radius:8px}.sb36-news-row{padding:12px 0;border-bottom:1px solid #dbe4ec;overflow-wrap:anywhere}.sb36-news-row p{margin:4px 0;color:#526679;font-size:13px}.sb36-detail-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.sb36-detail-tabs button[aria-pressed="true"]{background:#176a89;color:white}.sb36-detail-tabs button{cursor:pointer;border:1px solid #dbe4ec;border-radius:6px;padding:8px 12px}.sb36-fast-news button{margin:8px 0}.sb36-fast-news[hidden],main section[hidden],main section[data-ticker]>[hidden]{display:none!important}input[type=search]{margin-right:8px;max-width:100%;padding:8px;border:1px solid #dbe4ec;border-radius:6px}</style>'''
@@ -690,6 +774,15 @@ def test():
     m=bench_metrics(['positive','neutral','negative'],['positive','neutral','neutral']);assert m['confusion_matrix']==[[1,0,0],[0,1,0],[0,1,0]] and abs(m['accuracy']-2/3)<1e-8
     assert bench_metrics(['positive','neutral','negative'],['neutral']*3)['macro_f1']==1/6
     fake=sentiment_benchmark({},now,runner=lambda lang,texts: (_ for _ in ()).throw(RuntimeError('test')));assert fake['models']['English']['metrics'] is None and fake['real_news']['accuracy'] is None
+    assert not relevance_v2('AMD','AMD is a common retinal disorder') and relevance_v2('AMD','AMD chip revenues rise') and relevance_v2('AMD','Advanced Micro Devices announces update')
+    row={'id':'a','language':'English','url':'https://www.federalreserve.gov/newsevents/pressreleases/test.htm'}
+    candidates=[('fed-press',row,'Profit growth improves',sn.bulk.iso(now)),('fed-press',row,'Profit growth improves',sn.bulk.iso(now)),('fed-press',{**row,'url':'https://invalid.example/news'},'Rejected',sn.bulk.iso(now))]
+    cohort=review_cohort({},candidates,now,runner=lambda l,t:[{'status':'scored','model':sn.MODELS[l],'label':'positive','confidence':.9,'revision':'test'} for _ in t])
+    assert len(cohort['samples'])==1 and cohort['samples'][0]['status']=='scored' and 'headline' not in cohort['samples'][0] and 'title' not in cohort['samples'][0]
+    assert review_results(cohort,{})['English']['metrics'] is None
+    assert len(review_cohort({'real_news_evaluation':cohort},candidates,now)['samples'])==1
+    ident=cohort['samples'][0]['id'];doc={'version':REVIEW_VERSION,'reviewers':[{'reviewer':'a','independent_human_review':True,'labels':{ident:'positive'}},{'reviewer':'b','independent_human_review':True,'labels':{ident:'negative'}}]}
+    assert review_results(cohort,doc)['English']['disagreed']==1 and review_results(cohort,doc)['English']['metrics'] is None
     assert blocked_domain('n.news.naver.com') and blocked_domain('etoday.co.kr') and blocked_domain('koreatimes.co.kr')
     assert allowed_origin('official RSS: fed-press') and allowed_origin('official API: agency-open') and not allowed_origin('official RSS: etoday-market')
     sample={'slug':'nvidia-test','layer':'primary','headline':'NVIDIA announces update','published_at':'2026-12-31T03:45:00+00:00'}
