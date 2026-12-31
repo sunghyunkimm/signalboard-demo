@@ -178,6 +178,54 @@ def parse_rss(blob,lang,now,name=None):
             yield row,title,sn.bulk.iso(published)
 
 
+
+MOFE_API='https://apis.data.go.kr/1053000/brief/list'
+MOFE_TERMS='https://www.data.go.kr/data/15162042/openapi.do'
+def parse_mofe(data,now):
+    # Swagger list_response: result.items.item is object or array. Do not publish body or invent a detail URL.
+    if str(data.get('resultCode','')).upper() not in ('0','00','000','0000','200','SUCCESS'):
+        raise ValueError('unconfirmed API result code')
+    result=data.get('result') or {}; items=(result.get('items') or {}).get('item') or []
+    if isinstance(items,dict):items=[items]
+    if not isinstance(items,list):raise ValueError('unexpected item shape')
+    out=[];seen=set();today=now.astimezone(dt.timezone(dt.timedelta(hours=9))).date()
+    for item in items[:50]:
+        if not isinstance(item,dict):continue
+        iid=str(item.get('itemId') or '').strip(); title=' '.join(str(item.get('title') or '').split())[:512]
+        raw=str(item.get('registDate') or '').strip()
+        try:
+            day=dt.datetime.strptime(raw[:8],'%Y%m%d').date() if re.fullmatch(r'\d{8}',raw[:8]) else dt.date.fromisoformat(raw[:10])
+        except ValueError:continue
+        if not iid or iid in seen or not title or not today-dt.timedelta(days=1)<=day<=today:continue
+        seen.add(iid);out.append({'id':iid,'headline':title,'published_date':day.isoformat(),'url':None})
+    return out
+
+def fetch_mofe(started,previous):
+    import os
+    from urllib.request import Request,urlopen
+    from urllib.parse import urlencode
+    from urllib.error import HTTPError
+    prior=next((s for s in previous.get('sources',[]) if s['name']=='mofe-api'),{})
+    state={'name':'mofe-api','language':'Korean','url':MOFE_API,'terms_url':MOFE_TERMS,'license':'KOGL Type 1; 재정경제부 보도자료','status':'missing_credentials','matched':0,'eligible':0,'last_success_at':prior.get('last_success_at'),'recent_releases':prior.get('recent_releases',[])}
+    key=os.environ.get('DATA_GO_KR_SERVICE_KEY','').strip()
+    if not key:return state
+    if prior.get('retry_at') and dt.datetime.fromisoformat(prior['retry_at'])>started:
+        state.update(status='backoff',retry_at=prior['retry_at']);return state
+    state['status']='unavailable'
+    today=started.astimezone(dt.timezone(dt.timedelta(hours=9))).date()
+    query=urlencode({'serviceKey':key,'start_date':(today-dt.timedelta(days=1)).strftime('%Y%m%d'),'end_date':today.strftime('%Y%m%d'),'page_no':1,'page_unit':50,'result_type':'json'})
+    try:
+        with urlopen(Request(MOFE_API+'?'+query,headers={'Accept':'application/json','User-Agent':'SignalBoard-capstone/1.0'}),timeout=12) as r:
+            blob=r.read(2000001)
+            if len(blob)>2000000:raise ValueError('API size limit')
+        data=json.loads(blob); releases=parse_mofe(data,started)
+        state.update(status='ok',last_success_at=sn.bulk.iso(started),eligible=len(releases),recent_releases=releases[:10],total_available=data.get('totalCnt'))
+    except HTTPError as exc:
+        state['error']='HTTP '+str(exc.code)
+        if exc.code in (401,403,429):state['retry_at']=sn.bulk.iso(started+dt.timedelta(hours=1))
+    except Exception as exc:state['error']=type(exc).__name__  # never log request URL or credentials
+    return state
+
 def add_rss(live,titles,previous):
     from concurrent.futures import ThreadPoolExecutor
     from urllib.request import Request,urlopen
@@ -285,7 +333,7 @@ def build_snapshot(live, scores, previous, sources=None, metadata=None):
         k=(a['ticker'],a['language']); counts[k]=counts.get(k,0)+1
         if counts[k]<=FAST_LIMIT:bounded.append(a)
     articles=bounded
-    return {'schema':SCHEMA,'source':'GDELT GKG 2.1 metadata + licensed official releases and open newswire','sources':sources or [],'policy':{'version':'rights-v1','naver_search_api':'excluded','unverified_publisher_rss':'disabled','gdelt':'metadata only; https://www.gdeltproject.org/','daily_legacy':'historical research unchanged'},'attempted_at':attempt,'last_success_at':attempt if complete else previous.get('last_success_at'),'status':'ok' if complete else 'stale' if articles else 'unavailable','feeds':feeds,'articles':articles,'new_observations':sum((x['ticker'],x['language'],x['id']) not in old for x in articles),'new_scored':sum(v['new_scored'] for v in scores['models'].values()),'scope':'GDELT index only; AI title inference only from allowlisted first-party releases and newswire. Only KOGL MOTIR headlines are stored for attribution; no article bodies. Prior research artifacts unchanged.'}
+    return {'schema':SCHEMA,'source':'GDELT GKG 2.1 metadata + licensed official releases and open newswire','sources':sources or [],'policy':{'version':'rights-v1','naver_search_api':'excluded','unverified_publisher_rss':'disabled','gdelt':'metadata only; https://www.gdeltproject.org/','daily_legacy':'historical research unchanged'},'attempted_at':attempt,'last_success_at':attempt if complete else previous.get('last_success_at'),'status':'ok' if complete else 'stale' if articles else 'unavailable','feeds':feeds,'articles':articles,'new_observations':sum((x['ticker'],x['language'],x['id']) not in old for x in articles),'new_scored':sum(v['new_scored'] for v in scores['models'].values()),'scope':'GDELT index only; AI title inference only from allowlisted first-party releases and newswire. Only KOGL ministry headlines are stored for attribution; no article bodies. Prior research artifacts unchanged.'}
 
 def fast(out):
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
@@ -297,6 +345,7 @@ def fast(out):
         prior.pop('scope_id',None)  # bounded retry for titles that could not be scored
     live,titles=collect_fast(prior)
     live,sources,metadata=add_rss(live,titles,previous)
+    sources.append(fetch_mofe(dt.datetime.fromisoformat(live['attempted_at']),previous))
     live['fast_version']=FAST_VERSION
     old=fast_reuse(scoreprior)
     new_titles={k:v for k,v in titles.items() if k in metadata and k not in old}
@@ -324,7 +373,7 @@ async function platform(){if(platformData)return platformData;const r=await fetc
 function quality(q){return ({ok:'정상',ready:'정상',stale:'갱신 지연',unavailable:'수집 실패',missing:'데이터 부족'})[q]||q||'미확인'}
 function riskHome(box){const panel=mk('section',undefined,'panel sb36-fast-news'),body=mk('div');panel.append(mk('h2','종목별 위험 신호'),mk('p','기존 일봉 모델의 발행 기록이며 최신 뉴스로 즉시 재계산하지 않습니다.'),body);body.textContent='공개 위험 분석 데이터 읽는 중…';box.after(panel);platform().then(d=>{body.replaceChildren(mk('p','분석 데이터 생성 '+fmt(d.generated_at)));let all=d.assets.slice().sort((a,b)=>Number(b.prediction?.alert===true)-Number(a.prediction?.alert===true));for(const a of all.slice(0,6)){let p=a.prediction,r=mk('article',undefined,'sb36-news-row');r.append(link('marketwide.html?ticker='+encodeURIComponent(a.ticker),a.name+' ('+a.ticker+')'),mk('p','가격 '+quality(a.quality)+' · 거래일 '+(a.latest_price||'미수집')));r.append(mk('p',p&&Number.isFinite(p.score)&&p.issued_at?(p.alert?'경보':'기준 미만')+' · '+p.model+' · 점수 '+p.score.toFixed(3)+' · 발행 '+fmt(p.issued_at)+' · 기준일 '+p.date:'예측 발행 보류'));body.append(r)}}).catch(()=>body.textContent='위험 데이터 읽기 실패 · 판단 보류')}
 function link(url,label){const a=mk('a',label);a.href=url;return a}
-function renderNews(b){const d=newsData,t=b.ticker?.();b.rows.replaceChildren();if(!d){b.status.textContent='경량 뉴스 데이터를 아직 읽지 못했습니다. 기존 분석은 유지됩니다.';return}const elapsed=(Date.now()-Date.parse(d.attempted_at))/6e4,delay=!(elapsed>=0&&elapsed<=20);b.status.textContent=(d.status==='ok'?(delay?'갱신 지연':'정상 수집'):d.status==='stale'?'수집 실패 · 마지막 정상 데이터 유지':'수집 실패 · 데이터 없음')+' | 수집 시도 '+fmt(d.attempted_at)+' | 마지막 정상 '+fmt(d.last_success_at)+' | 새 관측 '+d.new_observations+'건 · 신규 분석 '+d.new_scored+'건';if(delay&&d.status!=='ok')b.status.textContent+=' | 갱신 지연';const op=d.operation;if(op){b.status.textContent+=' | 실행 '+({schedule:'예약',workflow_dispatch:'수동',workflow_run:'보조 실행',push:'코드 변경 자동'}[op.event]||'미확인')+' | 마지막 예약 실행 '+fmt(op.last_scheduled_run_at)+' | 마지막 예약 정상 수집 '+fmt(op.last_scheduled_ok_at)}else b.status.textContent+=' | 예약 실행 확인 정보 없음';if(d.sources?.length)b.status.textContent+=' | 허용 수집원 '+d.sources.map(s=>s.name+': '+({ok:'정상',not_modified:'변경 없음',backoff:'요청 대기',unavailable:'수집 실패'}[s.status]||'미확인')+' ('+(s.eligible??0)+'건 수집 / '+s.matched+'건 연결'+(s.error?' · '+s.error:'')+')').join(' / ');if(d.policy?.version==='rights-v1')b.status.textContent+=' | 네이버 API 제외 · GDELT 인덱스만 · 허용 소스만 AI 분석';if(t){const feeds=(d.feeds||[]).filter(f=>f.ticker===t);if(feeds.length)b.status.textContent+=' | 종목별 '+feeds.map(f=>f.language+': '+(f.status==='ok'?(f.observed_count?'정상':'데이터 부족'):f.status==='stale'?'수집 실패 · 이전 표본':'수집 실패')+' ('+(f.observed_count??0)+'건)').join(' / ')}if(!t){for(const s of d.sources||[]){if(!s.recent_releases?.length)continue;b.rows.append(mk('p','산업통상부 공식 보도자료 · 공공누리 제1유형 · 종목 미연결'));for(const a of s.recent_releases.slice(0,5)){const item=mk('article',undefined,'sb36-news-row');item.append(mk('b',a.headline),mk('p','산업통상부 | 발행일 '+a.published_date+' (시각 미제공) | 종목 영향 판단 보류'));try{const u=new URL(a.url);if(u.protocol==='https:'&&u.hostname.endsWith('.motir.go.kr')){const l=link(u.href,'원문 보기');l.target='_blank';l.rel='noopener noreferrer';item.append(l)}}catch(e){}b.rows.append(item)}}}let rows=d.articles.filter(a=>!t||a.ticker===t);if(!rows.length){b.rows.append(mk('p','이 종목의 최신 뉴스 표본이 없습니다. 수집 상태를 확인해 주세요. 판단 보류.'));return}for(const a of rows.slice(0,b.limit||12)){const item=mk('article',undefined,'sb36-news-row'),heading=mk('b',a.headline||'기사 제목 미공개 · '+a.domain);item.append(heading,mk('p',a.ticker+' · '+a.language+' | 발행 '+(/^\d{4}-\d{2}-\d{2}$/.test(a.published_at||'')?a.published_at+' (시각 미제공)':fmt(a.published_at))+' | 관측 '+fmt(a.seen_at)+' | 첫 경량 수집 '+fmt(a.collected_at)+' | '+(a.collection_origin||'GDELT')+(a.license?' | '+a.license:'')));const s=a.sentiment||{};item.append(mk('p',s.status==='scored'?'제목 감성: '+s.label+' ('+Number(s.score).toFixed(3)+') · 종목 관련성 및 핵심 이슈 미검증, 판단 보류':s.status==='rights_unconfirmed'?'AI 사용 권리 미확인 · 감성분석 제외':'감성 및 핵심 이슈 판단 보류'));try{const u=new URL(a.url);if(['https:','http:'].includes(u.protocol)){let l=link(u.href,'원문 보기');l.target='_blank';l.rel='noopener noreferrer';item.append(l)}}catch(e){}b.rows.append(item)}}
+function renderNews(b){const d=newsData,t=b.ticker?.();b.rows.replaceChildren();if(!d){b.status.textContent='경량 뉴스 데이터를 아직 읽지 못했습니다. 기존 분석은 유지됩니다.';return}const elapsed=(Date.now()-Date.parse(d.attempted_at))/6e4,delay=!(elapsed>=0&&elapsed<=20);b.status.textContent=(d.status==='ok'?(delay?'갱신 지연':'정상 수집'):d.status==='stale'?'수집 실패 · 마지막 정상 데이터 유지':'수집 실패 · 데이터 없음')+' | 수집 시도 '+fmt(d.attempted_at)+' | 마지막 정상 '+fmt(d.last_success_at)+' | 새 관측 '+d.new_observations+'건 · 신규 분석 '+d.new_scored+'건';if(delay&&d.status!=='ok')b.status.textContent+=' | 갱신 지연';const op=d.operation;if(op){b.status.textContent+=' | 실행 '+({schedule:'예약',workflow_dispatch:'수동',workflow_run:'보조 실행',push:'코드 변경 자동'}[op.event]||'미확인')+' | 마지막 예약 실행 '+fmt(op.last_scheduled_run_at)+' | 마지막 예약 정상 수집 '+fmt(op.last_scheduled_ok_at)}else b.status.textContent+=' | 예약 실행 확인 정보 없음';if(d.sources?.length)b.status.textContent+=' | 허용 수집원 '+d.sources.map(s=>s.name+': '+({ok:'정상',not_modified:'변경 없음',backoff:'요청 대기',missing_credentials:'인증키 등록 대기',unavailable:'수집 실패'}[s.status]||'미확인')+' ('+(s.eligible??0)+'건 수집 / '+s.matched+'건 연결'+(s.error?' · '+s.error:'')+')').join(' / ');if(d.policy?.version==='rights-v1')b.status.textContent+=' | 네이버 API 제외 · GDELT 인덱스만 · 허용 소스만 AI 분석';if(t){const feeds=(d.feeds||[]).filter(f=>f.ticker===t);if(feeds.length)b.status.textContent+=' | 종목별 '+feeds.map(f=>f.language+': '+(f.status==='ok'?(f.observed_count?'정상':'데이터 부족'):f.status==='stale'?'수집 실패 · 이전 표본':'수집 실패')+' ('+(f.observed_count??0)+'건)').join(' / ')}if(!t){for(const s of d.sources||[]){if(!s.recent_releases?.length)continue;const name=s.name==='mofe-api'?'재정경제부':'산업통상부';b.rows.append(mk('p',name+' 공식 보도자료 · 공공누리 제1유형 · 종목 미연결'));for(const a of s.recent_releases.slice(0,5)){const item=mk('article',undefined,'sb36-news-row');item.append(mk('b',a.headline),mk('p',name+' | 발행일 '+a.published_date+' (시각 미제공) | 종목 영향 판단 보류'));if(s.name==='mofe-api'){item.append(link(s.terms_url,'공식 API 출처 (개별 원문 주소 미확인)'))}try{const u=new URL(a.url);if(u.protocol==='https:'&&u.hostname.endsWith('.motir.go.kr')){const l=link(u.href,'원문 보기');l.target='_blank';l.rel='noopener noreferrer';item.append(l)}}catch(e){}b.rows.append(item)}}}let rows=d.articles.filter(a=>!t||a.ticker===t);if(!rows.length){b.rows.append(mk('p','이 종목의 최신 뉴스 표본이 없습니다. 수집 상태를 확인해 주세요. 판단 보류.'));return}for(const a of rows.slice(0,b.limit||12)){const item=mk('article',undefined,'sb36-news-row'),heading=mk('b',a.headline||'기사 제목 미공개 · '+a.domain);item.append(heading,mk('p',a.ticker+' · '+a.language+' | 발행 '+(/^\d{4}-\d{2}-\d{2}$/.test(a.published_at||'')?a.published_at+' (시각 미제공)':fmt(a.published_at))+' | 관측 '+fmt(a.seen_at)+' | 첫 경량 수집 '+fmt(a.collected_at)+' | '+(a.collection_origin||'GDELT')+(a.license?' | '+a.license:'')));const s=a.sentiment||{};item.append(mk('p',s.status==='scored'?'제목 감성: '+s.label+' ('+Number(s.score).toFixed(3)+') · 종목 관련성 및 핵심 이슈 미검증, 판단 보류':s.status==='rights_unconfirmed'?'AI 사용 권리 미확인 · 감성분석 제외':'감성 및 핵심 이슈 판단 보류'));try{const u=new URL(a.url);if(['https:','http:'].includes(u.protocol)){let l=link(u.href,'원문 보기');l.target='_blank';l.rel='noopener noreferrer';item.append(l)}}catch(e){}b.rows.append(item)}}
 async function refreshNews(){if(fetching)return;fetching=true;for(const b of boxes){b.button.disabled=true;b.status.textContent='공개 뉴스 JSON 재조회 중…'}try{const r=await fetch(raw+'?slot='+Math.floor(Date.now()/300000),{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();if(d.schema!=='signalboard-news-fast-v1'||!Array.isArray(d.articles)||!Number.isFinite(Date.parse(d.attempted_at)))throw Error('schema');if(newsData&&Date.parse(d.attempted_at)<Date.parse(newsData.attempted_at))throw Error('older snapshot');newsData=d;for(const b of boxes)renderNews(b)}catch(e){for(const b of boxes){renderNews(b);b.status.textContent='재조회 실패 · '+b.status.textContent}}finally{fetching=false;for(const b of boxes)b.button.disabled=false}}
 function newsBox(ticker,limit){const box=mk('section',undefined,'panel sb36-fast-news'),h=mk('h2','최신 뉴스 관측'),status=mk('p','뉴스 데이터 로딩 중…'),button=mk('button','공개 뉴스 JSON 다시 읽기'),rows=mk('div');status.setAttribute('role','status');button.type='button';button.onclick=refreshNews;box.append(h,status,button,mk('p','5분 예약 목표 · 제공처 갱신 및 스케줄 지연 가능. 발행 시각과 관측 시각을 구분하며 일봉 AI 예측 점수와 별개입니다.'),rows);boxes.push({ticker,limit,button,status,rows});return box}
 if(path==='index.html'||path==='news.html'){const box=newsBox(null,path==='index.html'?5:20);const h=$('h1',main);if(h)h.after(box);else main.prepend(box);if(path==='index.html'){let l=mk('p');l.append(link('marketwide.html','종목별 위험 신호 및 데이터 상태 확인'));box.append(l);riskHome(box)}}
@@ -377,6 +426,8 @@ def test():
     parsed=list(parse_rss(xml,'English',now));assert len(parsed)==1 and parsed[0][0]['url']=='https://example.org/a' and parsed[0][2]=='2026-12-31T03:45:00+00:00'
     kr='<rss><channel><item><title>삼성전자 관련 정책 발표</title><link>https://www.motir.go.kr/kor/article/ATCL3f49a5a8c/123/view</link><pubDate>2026-12-31</pubDate></item></channel></rss>'.encode()
     parsed_kr=list(parse_rss(kr,'Korean',now,'motir-press'));assert len(parsed_kr)==1 and parsed_kr[0][2]=='2026-12-31' and source_domain('motir-press',parsed_kr[0][0]['domain'])
+    mock={'resultCode':'00','result':{'items':{'item':{'itemId':'123','registDate':'20261231','title':'재정 정책 발표','contents':'excluded'}}}}
+    assert parse_mofe(mock,now)==[{'id':'123','headline':'재정 정책 발표','published_date':'2026-12-31','url':None}]
     live={'attempted_at':'2026-12-31T00:00:00+00:00','feeds':[{'ticker':'NVDA','language':'English','status':'ok','articles':[{'id':'a','language':'English','url':'https://example.com/a','domain':'example.com','seen_at':'2026-12-31T00:00:00+00:00'}]}]}
     scores={'articles':[],'models':{}}
     first=build_snapshot(live,scores,{})
