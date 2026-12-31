@@ -58,6 +58,7 @@ RSS_SOURCES = (
     ('bea-news','English','https://apps.bea.gov/rss/rss.xml'),
     ('motir-press','Korean','https://www.motir.go.kr/kor/article/ATCL3f49a5a8c/rss'),
     ('agency-open','English','https://agency.news/api/v0/export/events.jsonl'),
+    ('sec-press','English','https://www.sec.gov/news/pressreleases.rss'),
 )
 SOURCE_RIGHTS = {
     'fed-press':('federalreserve.gov','US public domain; Board-authored releases','https://www.federalreserve.gov/disclaimer.htm'),
@@ -66,6 +67,7 @@ SOURCE_RIGHTS = {
     'bea-news':('bea.gov','US public domain; BEA publications','https://www.bea.gov/help/faq/145'),
     'motir-press':('motir.go.kr','KOGL Type 1; 산업통상부 보도자료 (출처표시)','https://www.motir.go.kr/kor/article/ATCL3f49a5a8c'),
     'agency-open':('agency.news','CC BY 4.0; agency.news own headlines only','https://agency.news/data'),
+    'sec-press':('sec.gov','US government-authored SEC press releases; public reuse','https://www.sec.gov/files/about/webmaster-faq.htm'),
 }
 BLOCKED_DOMAINS=('naver.com','etoday.co.kr','koreatimes.co.kr')
 def blocked_domain(domain):
@@ -223,6 +225,9 @@ def mofe_diagnostic(blob):
     for marker,label in markers.items():
         if marker in sample:return label
     if not blob.strip():return 'empty_response'
+    trimmed=blob.lstrip()
+    if trimmed.startswith((b'{',b'[')):return 'malformed_json_body'
+    if trimmed.startswith(b'<?xml'):return 'malformed_xml_body'
     if b'<HTML' in sample or b'<!DOCTYPE HTML' in sample:return 'html_response'
     return 'non_json_non_xml_response'
 
@@ -300,9 +305,10 @@ def fetch_mofe(started,previous):
         state.update(status='backoff',retry_at=prior['retry_at']);return state
     state['status']='unavailable'
     today=started.astimezone(dt.timezone(dt.timedelta(hours=9))).date()
-    query=urlencode({'serviceKey':key,'start_date':(today-dt.timedelta(days=1)).strftime('%Y%m%d'),'end_date':today.strftime('%Y%m%d'),'page_no':1,'page_unit':50,'result_type':'json'})
+    query=urlencode({'serviceKey':key,'start_date':(today-dt.timedelta(days=1)).strftime('%Y%m%d'),'end_date':today.strftime('%Y%m%d'),'page_no':1,'page_unit':10,'result_type':'xml'})
+    state['requested_format']='xml'  # official portal sample; do not assume a JSON body
     try:
-        with urlopen(Request(MOFE_API+'?'+query,headers={'Accept':'application/json, application/xml, text/xml','User-Agent':'SignalBoard-capstone/1.0'}),timeout=12) as r:
+        with urlopen(Request(MOFE_API+'?'+query,headers={'Accept':'application/xml, text/xml, application/json','User-Agent':'SignalBoard-capstone/1.0'}),timeout=12) as r:
             blob=r.read(2000001)
             mime=r.headers.get_content_type()
             enc=r.headers.get('Content-Encoding','').lower().strip(); charset=(r.headers.get_content_charset() or '').lower()
@@ -315,9 +321,54 @@ def fetch_mofe(started,previous):
         if exc.code in (401,403,429):state['retry_at']=sn.bulk.iso(started+dt.timedelta(hours=1))
     except MofeResponseError as exc:
         state['error']=str(exc)  # only fixed labels or numeric gateway codes
-        if state['error'] in ('key_not_registered','service_access_denied','quota_exceeded','key_expired','invalid_key','missing_key','gateway_20','gateway_22','gateway_30','gateway_31','gateway_32'):
+        if state['error'] in ('key_not_registered','service_access_denied','quota_exceeded','key_expired','invalid_key','missing_key','gateway_20','gateway_22','gateway_30','gateway_31','gateway_32','malformed_json_body','malformed_xml_body','non_json_non_xml_response','html_response','empty_response'):
             state['retry_at']=sn.bulk.iso(started+dt.timedelta(hours=1))
     except Exception as exc:state['error']=type(exc).__name__  # never log request URL or credentials
+    return state
+
+SEC_COMPANIES={'NVDA':'0001045810','AAPL':'0000320193','MSFT':'0000789019','AMD':'0000002488'}
+def parse_sec_filings(data,ticker,cik,now):
+    if ticker not in data.get('tickers',[]) or str(data.get('cik','')).zfill(10)!=cik:raise ValueError('CIK identity mismatch')
+    recent=data.get('filings',{}).get('recent',{}); out=[]; seen=set()
+    for form,day,acc,doc in zip(*(recent.get(k,[]) for k in ('form','filingDate','accessionNumber','primaryDocument'))):
+        if form not in ('8-K','8-K/A','10-Q','10-Q/A','10-K','10-K/A'):continue
+        if not re.fullmatch(r'\d{10}-\d{2}-\d{6}',acc) or not re.fullmatch(r'[A-Za-z0-9_.-]+',doc) or doc in ('.','..'):continue
+        try:date=dt.date.fromisoformat(day)
+        except (ValueError,TypeError):continue
+        if not now.date()-dt.timedelta(days=14)<=date<=now.date() or acc in seen:continue
+        seen.add(acc);url='https://www.sec.gov/Archives/edgar/data/'+str(int(cik))+'/'+acc.replace('-','')+'/'+doc
+        out.append({'ticker':ticker,'form':form,'filing_date':day,'accession':acc,'url':url})
+        if len(out)>=3:break
+    return out
+
+def fetch_sec_filings(started,previous):
+    from urllib.request import Request,urlopen
+    from urllib.error import HTTPError
+    import time
+    prior=next((s for s in previous.get('sources',[]) if s['name']=='sec-filings'),{})
+    retained=[r for r in prior.get('filings',[]) if r.get('ticker') in SEC_COMPANIES and (started.date()-dt.timedelta(days=14)).isoformat()<=r.get('filing_date','')<=started.date().isoformat()]
+    state={'name':'sec-filings','language':'English','url':'https://data.sec.gov/submissions/','terms_url':'https://www.sec.gov/search-filings/edgar-application-programming-interfaces','license':'SEC EDGAR public filing metadata; no text inference','status':'unavailable','eligible':0,'matched':len(retained),'last_success_at':prior.get('last_success_at'),'filings':retained,'company_status':prior.get('company_status',{})}
+    if prior.get('retry_at') and dt.datetime.fromisoformat(prior['retry_at'])>started:
+        state.update(status='backoff',retry_at=prior['retry_at']);return state
+    if prior.get('last_success_at') and started-dt.datetime.fromisoformat(prior['last_success_at'])<dt.timedelta(hours=6):
+        state['status']='not_modified';return state
+    rows=[];failed=False;state['company_status']={}
+    for ticker,cik in SEC_COMPANIES.items():
+        try:
+            with urlopen(Request('https://data.sec.gov/submissions/CIK'+cik+'.json',headers={'Accept':'application/json','User-Agent':'SignalBoard capstone research (https://github.com/sunghyunkimm/signalboard-demo)'}),timeout=8) as r:
+                blob=r.read(4000001)
+                if len(blob)>4000000:raise ValueError('size limit')
+            rows.extend(parse_sec_filings(json.loads(blob),ticker,cik,started));state['company_status'][ticker]='ok'
+        except HTTPError as exc:
+            failed=True;state['company_status'][ticker]='HTTP '+str(exc.code)
+            if exc.code in (403,429):state['retry_at']=sn.bulk.iso(started+dt.timedelta(hours=24));break
+        except Exception as exc:
+            failed=True;state['company_status'][ticker]=type(exc).__name__
+        time.sleep(.3)
+    rows.extend(r for r in retained if state['company_status'].get(r['ticker'])!='ok')
+    state.update(filings=sorted(rows,key=lambda r:r['filing_date'],reverse=True),matched=len(rows),status='unavailable' if failed else 'ok')
+    if failed:state.setdefault('retry_at',sn.bulk.iso(started+dt.timedelta(hours=6)))
+    else:state['last_success_at']=sn.bulk.iso(started)
     return state
 
 def add_rss(live,titles,previous):
@@ -334,9 +385,10 @@ def add_rss(live,titles,previous):
         try:
             if state['retry_at'] and dt.datetime.fromisoformat(state['retry_at'])>started:
                 state['status']='backoff';return state,[]
-            if name=='agency-open' and last.get('last_success_at') and started-dt.datetime.fromisoformat(last['last_success_at'])<dt.timedelta(hours=6):
+            if name in ('agency-open','sec-press') and last.get('last_success_at') and started-dt.datetime.fromisoformat(last['last_success_at'])<dt.timedelta(hours=6 if name=='agency-open' else 1):
                 state['status']='not_modified';return state,[]
             headers={'User-Agent':'SignalBoard-capstone/1.0 (noncommercial academic RSS metadata)','Accept':'application/rss+xml, application/xml, text/xml, application/json, application/x-ndjson'}
+            if name=='sec-press':headers['User-Agent']='SignalBoard-capstone/1.0 (academic RSS reader; https://github.com/sunghyunkimm/signalboard-demo)'
             if state['etag']:headers['If-None-Match']=state['etag']
             if state['modified']:headers['If-Modified-Since']=state['modified']
             # MOTIR's official RSS button submits an empty POST form; GET returns 405.
@@ -346,6 +398,9 @@ def add_rss(live,titles,previous):
                 if len(blob)>2000000:raise ValueError('RSS size limit')
                 parsed=list(parse_agency(blob,started) if name=='agency-open' else parse_rss(blob,lang,started,name))
                 allowed=[p for p in parsed if source_domain(name,p[0]['domain'])]
+                if name=='sec-press':
+                    from urllib.parse import urlsplit
+                    allowed=[p for p in allowed if urlsplit(p[0]['url']).scheme=='https' and urlsplit(p[0]['url']).path.startswith(('/newsroom/press-releases/','/news/press-release/','/news/pressreleases/'))]
                 parsed=unique_source_items(allowed)
                 state.update(duplicates_removed=len(allowed)-len(parsed))
                 if name=='motir-press':state['recent_releases']=remember_releases([{'headline':title,'url':row['url'],'published_date':published} for row,title,published in parsed],last.get('recent_releases',[]),started)
@@ -449,6 +504,7 @@ def fast(out):
     live,titles=collect_fast(prior)
     live,sources,metadata=add_rss(live,titles,previous)
     sources.append(fetch_mofe(dt.datetime.fromisoformat(live['attempted_at']),previous))
+    sources.append(fetch_sec_filings(dt.datetime.fromisoformat(live['attempted_at']),previous))
     live['fast_version']=FAST_VERSION
     old=fast_reuse(scoreprior)
     new_titles={k:v for k,v in titles.items() if k in metadata and k not in old}
@@ -476,7 +532,7 @@ async function platform(){if(platformData)return platformData;const r=await fetc
 function quality(q){return ({ok:'정상',ready:'정상',stale:'갱신 지연',unavailable:'수집 실패',missing:'데이터 부족'})[q]||q||'미확인'}
 function riskHome(box){const panel=mk('section',undefined,'panel sb36-fast-news'),body=mk('div');panel.append(mk('h2','종목별 위험 신호'),mk('p','기존 일봉 모델의 발행 기록이며 최신 뉴스로 즉시 재계산하지 않습니다.'),body);body.textContent='공개 위험 분석 데이터 읽는 중…';box.after(panel);platform().then(d=>{body.replaceChildren(mk('p','분석 데이터 생성 '+fmt(d.generated_at)));let all=d.assets.slice().sort((a,b)=>Number(b.prediction?.alert===true)-Number(a.prediction?.alert===true));for(const a of all.slice(0,6)){let p=a.prediction,r=mk('article',undefined,'sb36-news-row');r.append(link('marketwide.html?ticker='+encodeURIComponent(a.ticker),a.name+' ('+a.ticker+')'),mk('p','가격 '+quality(a.quality)+' · 거래일 '+(a.latest_price||'미수집')));r.append(mk('p',p&&Number.isFinite(p.score)&&p.issued_at?(p.alert?'경보':'기준 미만')+' · '+p.model+' · 점수 '+p.score.toFixed(3)+' · 발행 '+fmt(p.issued_at)+' · 기준일 '+p.date:'예측 발행 보류'));body.append(r)}}).catch(()=>body.textContent='위험 데이터 읽기 실패 · 판단 보류')}
 function link(url,label){const a=mk('a',label);a.href=url;return a}
-function renderNews(b){const d=newsData,t=b.ticker?.();b.rows.replaceChildren();if(!d){b.status.textContent='경량 뉴스 데이터를 아직 읽지 못했습니다. 기존 분석은 유지됩니다.';return}const elapsed=(Date.now()-Date.parse(d.attempted_at))/6e4,delay=!(elapsed>=0&&elapsed<=40);b.status.textContent=(d.status==='ok'?(delay?'갱신 지연':'정상 수집'):d.status==='stale'?'수집 실패 · 마지막 정상 데이터 유지':'수집 실패 · 데이터 없음')+' | 수집 시도 '+fmt(d.attempted_at)+' | 마지막 정상 '+fmt(d.last_success_at)+' | 새 관측 '+d.new_observations+'건 · 신규 분석 '+d.new_scored+'건';if(delay&&d.status!=='ok')b.status.textContent+=' | 갱신 지연';const op=d.operation;if(op){b.status.textContent+=' | 실행 '+(op.declared_origin==='external_scheduler_declared'?'외부 호출(신고값)':({schedule:'예약',workflow_dispatch:'수동',workflow_run:'보조 실행',push:'코드 변경 자동'}[op.event]||'미확인'))+' | 마지막 예약 실행 '+fmt(op.last_scheduled_run_at)+' | 마지막 예약 정상 수집 '+fmt(op.last_scheduled_ok_at)+' | 15분 예약 목표'}else b.status.textContent+=' | 예약 실행 확인 정보 없음';if(d.sources?.length)b.status.textContent+=' | 허용 수집원 '+d.sources.map(s=>s.name+': '+({ok:'정상',not_modified:'변경 없음',backoff:'요청 대기',missing_credentials:'인증키 등록 대기',unavailable:'수집 실패'}[s.status]||'미확인')+' ('+(s.eligible??0)+'건 수집 / '+s.matched+'건 연결'+(s.duplicates_removed?' · 중복 '+s.duplicates_removed+'건 제거':'')+(s.recent_releases?.length?' · 현재 보도자료 '+s.recent_releases.length+'건':'')+(s.error?' · '+s.error:'')+')').join(' / ');if(d.policy?.version==='rights-v1')b.status.textContent+=' | 네이버 API 제외 · GDELT 인덱스만 · 허용 소스만 AI 분석';if(t){const c=d.sentiment_coverage?.[t];if(c)b.status.textContent+=' | 감성 품질: 관측 '+c.observed+'건 · AI 허용 '+c.eligible+'건 · 분석 '+c.scored+'건 · 보류 '+c.abstained+'건 · 독립 정답 라벨 '+c.labeled+'건 · 정확도 검증 보류';const feeds=(d.feeds||[]).filter(f=>f.ticker===t);if(feeds.length)b.status.textContent+=' | 종목별 '+feeds.map(f=>f.language+': '+(f.status==='ok'?(f.observed_count?'정상':'데이터 부족'):f.status==='stale'?'수집 실패 · 이전 표본':'수집 실패')+' ('+(f.observed_count??0)+'건)').join(' / ')}if(!t){for(const s of d.sources||[]){if(!s.recent_releases?.length)continue;const name=s.name==='mofe-api'?'재정경제부':'산업통상부';b.rows.append(mk('p',name+' 공식 보도자료 · 공공누리 제1유형 · 종목 미연결'));for(const a of s.recent_releases.slice(0,5)){const item=mk('article',undefined,'sb36-news-row');item.append(mk('b',a.headline),mk('p',name+' | 발행일 '+a.published_date+' (발행 시각 미제공) | 수집 '+fmt(a.collected_at)+' | 종목 영향 판단 보류'));if(s.name==='mofe-api'){item.append(link(s.terms_url,'공식 API 출처 (개별 원문 주소 미확인)'))}try{const u=new URL(a.url);if(u.protocol==='https:'&&u.hostname.endsWith('.motir.go.kr')){const l=link(u.href,'원문 보기');l.target='_blank';l.rel='noopener noreferrer';item.append(l)}}catch(e){}b.rows.append(item)}}}let rows=d.articles.filter(a=>!t||a.ticker===t);if(!rows.length){b.rows.append(mk('p','이 종목의 최신 뉴스 표본이 없습니다. 수집 상태를 확인해 주세요. 판단 보류.'));return}for(const a of rows.slice(0,b.limit||12)){const item=mk('article',undefined,'sb36-news-row'),heading=mk('b',a.headline||'기사 제목 미공개 · '+a.domain);item.append(heading,mk('p',a.ticker+' · '+a.language+' | 발행 '+(/^\d{4}-\d{2}-\d{2}$/.test(a.published_at||'')?a.published_at+' (시각 미제공)':fmt(a.published_at))+' | 관측 '+fmt(a.seen_at)+' | 첫 경량 수집 '+fmt(a.collected_at)+' | '+(a.collection_origin||'GDELT')+(a.license?' | '+a.license:'')));const s=a.sentiment||{};item.append(mk('p',s.status==='scored'?'제목 감성: '+s.label+' ('+Number(s.score).toFixed(3)+') · 종목 관련성 및 핵심 이슈 미검증, 판단 보류':s.status==='rights_unconfirmed'?'AI 사용 권리 미확인 · 감성분석 제외':'감성 및 핵심 이슈 판단 보류'));try{const u=new URL(a.url);if(['https:','http:'].includes(u.protocol)){let l=link(u.href,'원문 보기');l.target='_blank';l.rel='noopener noreferrer';item.append(l)}}catch(e){}b.rows.append(item)}}
+function renderNews(b){const d=newsData,t=b.ticker?.();b.rows.replaceChildren();if(!d){b.status.textContent='경량 뉴스 데이터를 아직 읽지 못했습니다. 기존 분석은 유지됩니다.';return}const elapsed=(Date.now()-Date.parse(d.attempted_at))/6e4,delay=!(elapsed>=0&&elapsed<=40);b.status.textContent=(d.status==='ok'?(delay?'갱신 지연':'정상 수집'):d.status==='stale'?'수집 실패 · 마지막 정상 데이터 유지':'수집 실패 · 데이터 없음')+' | 수집 시도 '+fmt(d.attempted_at)+' | 마지막 정상 '+fmt(d.last_success_at)+' | 새 관측 '+d.new_observations+'건 · 신규 분석 '+d.new_scored+'건';if(delay&&d.status!=='ok')b.status.textContent+=' | 갱신 지연';const op=d.operation;if(op){b.status.textContent+=' | 실행 '+(op.declared_origin==='external_scheduler_declared'?'외부 호출(신고값)':({schedule:'예약',workflow_dispatch:'수동',workflow_run:'보조 실행',push:'코드 변경 자동'}[op.event]||'미확인'))+' | 마지막 예약 실행 '+fmt(op.last_scheduled_run_at)+' | 마지막 예약 정상 수집 '+fmt(op.last_scheduled_ok_at)+' | 15분 예약 목표'}else b.status.textContent+=' | 예약 실행 확인 정보 없음';if(d.sources?.length)b.status.textContent+=' | 허용 수집원 '+d.sources.map(s=>s.name+': '+({ok:'정상',not_modified:'변경 없음',backoff:'요청 대기',missing_credentials:'인증키 등록 대기',unavailable:'수집 실패'}[s.status]||'미확인')+' ('+(s.eligible??0)+'건 수집 / '+s.matched+'건 연결'+(s.duplicates_removed?' · 중복 '+s.duplicates_removed+'건 제거':'')+(s.recent_releases?.length?' · 현재 보도자료 '+s.recent_releases.length+'건':'')+(s.error?' · '+s.error:'')+')').join(' / ');if(d.policy?.version==='rights-v1')b.status.textContent+=' | 네이버 API 제외 · GDELT 인덱스만 · 허용 소스만 AI 분석';if(t){const c=d.sentiment_coverage?.[t];if(c)b.status.textContent+=' | 감성 품질: 관측 '+c.observed+'건 · AI 허용 '+c.eligible+'건 · 분석 '+c.scored+'건 · 보류 '+c.abstained+'건 · 독립 정답 라벨 '+c.labeled+'건 · 정확도 검증 보류';const feeds=(d.feeds||[]).filter(f=>f.ticker===t);if(feeds.length)b.status.textContent+=' | 종목별 '+feeds.map(f=>f.language+': '+(f.status==='ok'?(f.observed_count?'정상':'데이터 부족'):f.status==='stale'?'수집 실패 · 이전 표본':'수집 실패')+' ('+(f.observed_count??0)+'건)').join(' / ')}const fs=(d.sources||[]).find(s=>s.name==='sec-filings');if(fs&&(!t||['NVDA','AAPL','MSFT','AMD'].includes(t))){const filings=(fs.filings||[]).filter(x=>!t||x.ticker===t);b.rows.append(mk('p','SEC EDGAR 기업 공식 공시 · 최근 14일 · '+quality(fs.status)+' · 뉴스 감성 추론 제외'));if(!filings.length)b.rows.append(mk('p','확인된 최신 공시 표본 없음 · '+(t?(fs.company_status?.[t]||'미확인'):'수집 상태 확인')));for(const a of filings.slice(0,6)){try{const u=new URL(a.url);if(u.protocol!=='https:'||u.hostname!=='www.sec.gov')continue;const item=mk('article',undefined,'sb36-news-row');item.append(mk('b',a.ticker+' · '+a.form),mk('p','공시일 '+a.filing_date+' · 감성 판단 보류'),link(u.href,'SEC 공식 공시 원문'));b.rows.append(item)}catch(e){}}}if(!t){for(const s of d.sources||[]){if(!s.recent_releases?.length)continue;const name=s.name==='mofe-api'?'재정경제부':'산업통상부';b.rows.append(mk('p',name+' 공식 보도자료 · 공공누리 제1유형 · 종목 미연결'));for(const a of s.recent_releases.slice(0,5)){const item=mk('article',undefined,'sb36-news-row');item.append(mk('b',a.headline),mk('p',name+' | 발행일 '+a.published_date+' (발행 시각 미제공) | 수집 '+fmt(a.collected_at)+' | 종목 영향 판단 보류'));if(s.name==='mofe-api'){item.append(link(s.terms_url,'공식 API 출처 (개별 원문 주소 미확인)'))}try{const u=new URL(a.url);if(u.protocol==='https:'&&u.hostname.endsWith('.motir.go.kr')){const l=link(u.href,'원문 보기');l.target='_blank';l.rel='noopener noreferrer';item.append(l)}}catch(e){}b.rows.append(item)}}}let rows=d.articles.filter(a=>!t||a.ticker===t);if(!rows.length){b.rows.append(mk('p','이 종목의 최신 뉴스 표본이 없습니다. 수집 상태를 확인해 주세요. 판단 보류.'));return}for(const a of rows.slice(0,b.limit||12)){const item=mk('article',undefined,'sb36-news-row'),heading=mk('b',a.headline||'기사 제목 미공개 · '+a.domain);item.append(heading,mk('p',a.ticker+' · '+a.language+' | 발행 '+(/^\d{4}-\d{2}-\d{2}$/.test(a.published_at||'')?a.published_at+' (시각 미제공)':fmt(a.published_at))+' | 관측 '+fmt(a.seen_at)+' | 첫 경량 수집 '+fmt(a.collected_at)+' | '+(a.collection_origin||'GDELT')+(a.license?' | '+a.license:'')));const s=a.sentiment||{};item.append(mk('p',s.status==='scored'?'제목 감성: '+s.label+' ('+Number(s.score).toFixed(3)+') · 종목 관련성 및 핵심 이슈 미검증, 판단 보류':s.status==='rights_unconfirmed'?'AI 사용 권리 미확인 · 감성분석 제외':'감성 및 핵심 이슈 판단 보류'));try{const u=new URL(a.url);if(['https:','http:'].includes(u.protocol)){let l=link(u.href,'원문 보기');l.target='_blank';l.rel='noopener noreferrer';item.append(l)}}catch(e){}b.rows.append(item)}}
 async function refreshNews(){if(fetching)return;fetching=true;for(const b of boxes){b.button.disabled=true;b.status.textContent='공개 뉴스 JSON 재조회 중…'}try{const r=await fetch(raw+'?refresh='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();if(d.schema!=='signalboard-news-fast-v1'||!Array.isArray(d.articles)||!Number.isFinite(Date.parse(d.attempted_at)))throw Error('schema');if(newsData&&Date.parse(d.attempted_at)<Date.parse(newsData.attempted_at))throw Error('older snapshot');newsData=d;for(const b of boxes)renderNews(b)}catch(e){for(const b of boxes){renderNews(b);b.status.textContent='재조회 실패 · '+b.status.textContent}}finally{fetching=false;for(const b of boxes)b.button.disabled=false}}
 function newsBox(ticker,limit){const box=mk('section',undefined,'panel sb36-fast-news'),h=mk('h2','최신 뉴스 관측'),status=mk('p','뉴스 데이터 로딩 중…'),button=mk('button','공개 뉴스 JSON 다시 읽기'),rows=mk('div');status.setAttribute('role','status');button.type='button';button.onclick=refreshNews;box.append(h,status,button,mk('p','15분 예약 목표 · 제공처 갱신 및 스케줄 지연 가능. 발행 시각과 관측 시각을 구분하며 일봉 AI 예측 점수와 별개입니다.'),rows);boxes.push({ticker,limit,button,status,rows});return box}
 if(path==='index.html'||path==='news.html'){const box=newsBox(null,path==='index.html'?5:20);const h=$('h1',main);if(h)h.after(box);else main.prepend(box);if(path==='index.html'){let l=mk('p');l.append(link('marketwide.html','종목별 위험 신호 및 데이터 상태 확인'));box.append(l);riskHome(box)}}
@@ -539,7 +595,14 @@ def test():
     assert parse_mofe(decode_mofe(xml_mofe),now)[0]['id']=='123'
     try:decode_mofe(b'<OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse>');raise AssertionError('gateway error accepted')
     except MofeResponseError as exc:assert str(exc)=='gateway_30'
+    testsec={'cik':1045810,'tickers':['NVDA'],'filings':{'recent':{'form':['8-K','4'],'filingDate':['2026-12-30','2026-12-30'],'accessionNumber':['0001045810-26-000001','0001045810-26-000002'],'primaryDocument':['test.htm','test2.htm']}}}
+    assert parse_sec_filings(testsec,'NVDA','0001045810',now)==[{'ticker':'NVDA','form':'8-K','filing_date':'2026-12-30','accession':'0001045810-26-000001','url':'https://www.sec.gov/Archives/edgar/data/1045810/000104581026000001/test.htm'}]
+    try:parse_sec_filings(testsec,'AAPL','0000320193',now);raise AssertionError('wrong ticker accepted')
+    except ValueError:pass
     assert mofe_diagnostic(b'<html>unavailable</html>')=='html_response'
+    assert mofe_diagnostic(b'{broken-json')=='malformed_json_body'
+    assert mofe_diagnostic(b'<?xml broken')=='malformed_xml_body'
+    assert allowed_origin('official RSS: sec-press') and source_domain('sec-press','www.sec.gov') and not source_domain('sec-press','sec.gov.example.org')
     assert mofe_diagnostic(b'SERVICE_KEY_IS_NOT_REGISTERED_ERROR')=='key_not_registered'
     assert mofe_diagnostic(b'')=='empty_response'
     assert title_key('삼성전자 · 실적')==title_key('삼성전자 실적')
