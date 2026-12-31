@@ -2,7 +2,11 @@ name: SignalBoard lightweight news observations
 on:
   workflow_dispatch:
   schedule:
-    - cron: '3-58/5 * * * *'
+    - cron: '3,8,13,18,23,28,33,38,43,48,53,58 * * * *'
+  workflow_run:
+    workflows: ['SignalBoard Sprint36 unified navigation and data reliability']
+    types: [completed]
+    branches: [main]
 permissions:
   contents: write
 concurrency:
@@ -10,6 +14,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   collect:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -53,7 +58,23 @@ jobs:
           HF_HUB_DISABLE_XET: '1'
           HF_HUB_DOWNLOAD_TIMEOUT: '60'
         run: |
-          .fast-nlp/bin/python sprint36_followup.py fast --out "$RUNNER_TEMP/newsdata"
+          set -euo pipefail
+          target="$RUNNER_TEMP/newsdata"
+          if test -f "$target/news-live.json"; then cp "$target/news-live.json" "$RUNNER_TEMP/news-previous.json"; fi
+          .fast-nlp/bin/python sprint36_followup.py fast --out "$target"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP']); p=root/'newsdata'/'news-live.json'
+          data=json.loads(p.read_text()); old=root/'news-previous.json'
+          prior=json.loads(old.read_text()) if old.exists() else {}
+          event=os.environ['GITHUB_EVENT_NAME']
+          last=prior.get('operation',{})
+          op={'event':event,'run_id':os.environ['GITHUB_RUN_ID'], 'last_scheduled_run_at':data['attempted_at'] if event=='schedule' else last.get('last_scheduled_run_at'), 'last_scheduled_ok_at':data['attempted_at'] if event=='schedule' and data['status']=='ok' else last.get('last_scheduled_ok_at')}
+          data['operation']=op
+          tmp=p.with_suffix('.tmp');tmp.write_text(json.dumps(data,ensure_ascii=False,allow_nan=False),encoding='utf8');tmp.replace(p)
+          print('News operation:',json.dumps(op))
+          PY
       - name: Publish only validated public metadata to isolated branch
         run: |
           set -euo pipefail
