@@ -857,8 +857,9 @@ def filing_collect42(previous,now):
     quarters=[(y,q) for y in range(2026,2021,-1) for q in (4,3,2,1) if (y,q)<=(now.year,(now.month-1)//3+1)]
     for name in ('sec-quarterly','opendart-periodic'):
         prior=states.get(name,{});cursor=int(prior.get('cursor',0));s={**prior,'cursor':cursor}
+        backfill=name=='opendart-periodic' and cursor>0 and prior.get('status')=='ok' and 'earnings_attempted' not in prior and bool(os.environ.get('DART_API_KEY','').strip())
         try:
-            if prior.get('next_at') and now<dt.datetime.fromisoformat(prior['next_at']) and not (name=='opendart-periodic' and prior.get('status')=='key_required' and os.environ.get('DART_API_KEY','').strip()):continue
+            if prior.get('next_at') and now<dt.datetime.fromisoformat(prior['next_at']) and not backfill and not (name=='opendart-periodic' and prior.get('status')=='key_required' and os.environ.get('DART_API_KEY','').strip()):continue
         except (ValueError,TypeError):pass
         s.update(status='unavailable',attempted_at=sn.bulk.iso(now),next_at=sn.bulk.iso(now+dt.timedelta(hours=6)),eligible=0);s.pop('error',None)
         try:
@@ -885,11 +886,11 @@ def filing_collect42(previous,now):
                         root=ET.fromstring(z.read(n));codes={r.findtext('stock_code'):r.findtext('corp_code') for r in root.findall('list') if r.findtext('stock_code') in FILING_KR and re.fullmatch(r'\d{8}',r.findtext('corp_code') or '')}
                     s['codes']=codes
                 tasks=[(t,y) for y in range(min(now.year,2026),2021,-1) for t in FILING_KR]
-                if cursor>=len(tasks):s.update(status='complete');states[name]=s;continue
-                ticker,y=tasks[cursor];s['period']=f'{ticker} {y}'
+                if cursor>=len(tasks) and not backfill:s.update(status='complete');states[name]=s;continue
+                ticker,y=tasks[cursor-1 if backfill else cursor];s['period']=f'{ticker} {y}'
                 if ticker not in codes:raise ValueError('corp code missing')
-                rows=[];page=1
-                while page<=5:
+                rows=[r for r in records.values() if r.get('ticker')==ticker and r.get('source')=='OpenDART' and str(r.get('filed','')).startswith(str(y)+'-')] if backfill else [];page=1
+                while not backfill and page<=5:
                     d=json.loads(dart('list.json',corp_code=codes[ticker],bgn_de=f'{y}0101',end_de=min(f'{y}1231',now.date().strftime('%Y%m%d')),pblntf_ty='A',page_no=page,page_count=100))
                     if d.get('status')=='013':break
                     if d.get('status')!='000':s['error']='DART '+str(d.get('status'))[:3];raise ValueError('DART status')
@@ -911,7 +912,7 @@ def filing_collect42(previous,now):
                         s['earnings_errors'].append('HTTP '+str(exc.code))
                         if exc.code in (403,429):s['next_at']=sn.bulk.iso(now+dt.timedelta(hours=24));break
                     except Exception as exc:s['earnings_errors'].append(type(exc).__name__);break
-            remember(rows);s.update(status='ok',cursor=cursor+1,eligible=len(rows),last_success_at=sn.bulk.iso(now))
+            remember(rows);s.update(status='ok',cursor=cursor+(0 if backfill else 1),eligible=len(rows),last_success_at=prior.get('last_success_at') if backfill else sn.bulk.iso(now),reused_filing_metadata=bool(backfill))
         except HTTPError as exc:
             s['error']='HTTP '+str(exc.code)
             if exc.code in (403,429):s['next_at']=sn.bulk.iso(now+dt.timedelta(hours=24))
