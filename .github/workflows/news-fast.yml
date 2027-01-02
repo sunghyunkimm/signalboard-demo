@@ -70,6 +70,7 @@ jobs:
           DATA_GO_KR_SERVICE_KEY: ${{ secrets.DATA_GO_KR_SERVICE_KEY }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
           SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+          LOCAL_DOCS_API_KEY: ${{ secrets.LOCAL_DOCS_API_KEY }}
           HF_HUB_DISABLE_XET: '1'
           HF_HUB_DOWNLOAD_TIMEOUT: '60'
         run: |
