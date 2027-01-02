@@ -918,6 +918,54 @@ def bok_collect45(state,now):
     except Exception as exc:s['error']=type(exc).__name__
     state[name]=s
 
+# Sprint45: official local-government document API, approval-gated schema probe only.
+LOCAL_DOCS_URL='https://apis.data.go.kr/B551982/lpd/doc_info'
+LOCAL_DOCS_TERMS='https://www.data.go.kr/data/15179326/openapi.do'
+def local_doc_schema45(blob):
+    # Only report sanitized field names and sample count, never document text or personal data.
+    if len(blob)>2000000:raise ValueError('response_size_limit')
+    data=json.loads(blob.decode('utf-8-sig'))
+    if not isinstance(data,dict):raise ValueError('unexpected_schema')
+    obj=data.get('response',data)
+    if not isinstance(obj,dict):raise ValueError('unexpected_schema')
+    header=obj.get('header');body=obj.get('body')
+    if not isinstance(header,dict):raise ValueError('missing_header')
+    code=str(header.get('resultCode','')).strip()
+    if code not in ('0','00','0000'):
+        raise ValueError('gateway_'+code if re.fullmatch(r'[0-9]{1,4}',code) else 'gateway_unknown')
+    if not isinstance(body,dict):raise ValueError('unexpected_body')
+    rows=body.get('items',body.get('item',body.get('data',[])))
+    if isinstance(rows,dict):rows=rows.get('item',[])
+    if isinstance(rows,dict):rows=[rows]
+    if not isinstance(rows,list) or len(rows)>100:raise ValueError('unexpected_rows')
+    fields=sorted({k for row in rows if isinstance(row,dict) for k in row if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,39}',k)})[:50]
+    return len([r for r in rows if isinstance(r,dict)]),fields
+
+def local_docs_probe45(state,now):
+    import os
+    from urllib.request import Request,urlopen
+    from urllib.error import HTTPError
+    from urllib.parse import urlencode,unquote,urlsplit
+    name='local-docs-api';prior=state.get(name,{});s=dict(prior)
+    key=os.environ.get('LOCAL_DOCS_API_KEY','').strip()
+    if not key:
+        state[name]={'status':'key_required','eligible':0,'url':LOCAL_DOCS_TERMS,'rights':'development approval required; schema probe only','attempted_at':sn.bulk.iso(now)};return
+    if prior.get('next_at') and now<dt.datetime.fromisoformat(prior['next_at']):return
+    if re.search(r'%[0-9A-Fa-f]{2}',key):key=unquote(key)
+    s.update(status='unavailable',eligible=0,url=LOCAL_DOCS_TERMS,attempted_at=sn.bulk.iso(now),next_at=sn.bulk.iso(now+dt.timedelta(hours=24)),rights='schema probe only; no AI or public document metadata until approval and validation');s.pop('error',None)
+    params=urlencode({'serviceKey':key,'pageNo':1,'numOfRows':10,'type':'JSON','docTtl':'수출'})
+    try:
+        with urlopen(Request(LOCAL_DOCS_URL+'?'+params,headers={'Accept':'application/json','User-Agent':'SignalBoard-capstone/1.0'}),timeout=12) as r:
+            u=urlsplit(r.geturl())
+            if u.scheme!='https' or u.hostname!='apis.data.go.kr':raise ValueError('redirect outside source')
+            blob=r.read(2000001)
+        n,fields=local_doc_schema45(blob);s.update(status='schema_verified' if n else 'no_sample_rows',sample_count=n,sample_fields=fields,last_success_at=sn.bulk.iso(now))
+    except HTTPError as exc:s['error']='HTTP '+str(exc.code)
+    except (ValueError,UnicodeError) as exc:
+        label=str(exc);s['error']=label if re.fullmatch(r'(response_size_limit|unexpected_schema|missing_header|unexpected_body|unexpected_rows|gateway_(?:[0-9]{1,4}|unknown)|redirect outside source)',label) else type(exc).__name__
+    except Exception as exc:s['error']=type(exc).__name__
+    state[name]=s
+
 def archive_collect41(previous,now):
     from urllib.request import Request,urlopen
     from urllib.error import HTTPError
@@ -961,6 +1009,7 @@ def archive_collect41(previous,now):
     customs_collect45(state,rows,candidates,now)
     mss_collect45(state,rows,candidates,now)
     bok_collect45(state,now)
+    local_docs_probe45(state,now)
     return {'version':ARCHIVE_VERSION,'attempted_at':sn.bulk.iso(now),'sources':state,'rows':list(rows.values()),'limit':ARCHIVE_LIMIT,'scope':'retrospective metadata only; never point-in-time prediction history or model training labels'},candidates
 
 def archive_summary41(archive,cohort):
@@ -1354,6 +1403,9 @@ def apply(out):
     print('Existing stock and news pages enhanced; no research JSON changed')
 
 def test():
+    assert local_doc_schema45(b'{"response":{"header":{"resultCode":"00"},"body":{"items":[{"docTtl":"example","docUnqId":"id"}]}}}')==(1,['docTtl','docUnqId'])
+    try:local_doc_schema45(b'{"header":{"resultCode":"30"},"body":{}}');raise AssertionError('gateway failure accepted')
+    except ValueError as exc:assert str(exc)=='gateway_30'
     assert bok_links45(b'<rss><channel><item><link>https://www.bok.or.kr/portal/bbs/B0000552/view.do?nttId=123&amp;menuNo=200690</link></item><item><link>https://invalid.example/portal/bbs/B0000552/view.do?nttId=1</link></item></channel></rss>')==['https://www.bok.or.kr/portal/bbs/B0000552/view.do?nttId=123&menuNo=200690']
     assert bok_links45(b'<rss><channel><item><link>https://www.bok.or.kr/portal/bbs/B0000552/view.do?nttId=x</link></item></channel></rss>')==[]
     assert mss_right45('<h1>중소기업 금융 정책 발표</h1><p>중소기업 금융 정책 발표 저작물은 공공누리 제1유형(출처표시)</p>'.encode(),'중소기업 금융 정책 발표')
